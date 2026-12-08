@@ -44,71 +44,6 @@ extern "C" {
     fn MIDISend(port: u32, destination: u32, list: *const PacketList) -> i32;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc::{self, Sender};
-    use std::time::Duration;
-
-    extern "C" {
-        fn MIDIDestinationCreate(
-            client: u32,
-            name: CfString,
-            callback: extern "C" fn(*const PacketList, *mut c_void, *mut c_void),
-            context: *mut c_void,
-            destination: *mut u32,
-        ) -> i32;
-        fn MIDIEndpointDispose(endpoint: u32) -> i32;
-    }
-
-    #[repr(C, packed(4))]
-    struct ReceivedPacket {
-        packet_count: u32,
-        timestamp: u64,
-        length: u16,
-        data: [u8; 256],
-    }
-
-    extern "C" fn receive(list: *const PacketList, context: *mut c_void, _: *mut c_void) {
-        unsafe {
-            let packet = &*list.cast::<ReceivedPacket>();
-            if packet.packet_count != 0 && usize::from(packet.length) <= packet.data.len() {
-                let tx = &*context.cast::<Sender<Vec<u8>>>();
-                let _ = tx.send(packet.data[..usize::from(packet.length)].to_vec());
-            }
-        }
-    }
-
-    #[ignore = "requires a running CoreMIDI server"]
-    #[test]
-    fn sends_exact_sysex_to_a_virtual_port() {
-        let output = MidiOutput::open().expect("create CoreMIDI output");
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        let mut endpoint = 0;
-        let mut tx = Box::new(tx);
-        unsafe {
-            let name =
-                CFStringCreateWithCString(ptr::null(), c"tram8 loopback test".as_ptr(), UTF8);
-            assert!(!name.is_null());
-            let status = MIDIDestinationCreate(
-                output.client,
-                name,
-                receive,
-                (&mut *tx as *mut Sender<Vec<u8>>).cast(),
-                &mut endpoint,
-            );
-            CFRelease(name);
-            assert_eq!(status, 0);
-            let bytes = [0xf0, 0x7d, 0x27, 0xf7];
-            let sent = output.send(endpoint, &bytes);
-            let received = rx.recv_timeout(Duration::from_secs(2));
-            MIDIEndpointDispose(endpoint);
-            assert!(sent);
-            assert_eq!(received.unwrap(), bytes);
-        }
-    }
-}
-
 const UTF8: u32 = 0x08000100;
 
 pub fn first_destination() -> u32 {
@@ -190,6 +125,71 @@ impl Drop for MidiOutput {
         unsafe {
             MIDIPortDispose(self.port);
             MIDIClientDispose(self.client);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{self, Sender};
+    use std::time::Duration;
+
+    extern "C" {
+        fn MIDIDestinationCreate(
+            client: u32,
+            name: CfString,
+            callback: extern "C" fn(*const PacketList, *mut c_void, *mut c_void),
+            context: *mut c_void,
+            destination: *mut u32,
+        ) -> i32;
+        fn MIDIEndpointDispose(endpoint: u32) -> i32;
+    }
+
+    #[repr(C, packed(4))]
+    struct ReceivedPacket {
+        packet_count: u32,
+        timestamp: u64,
+        length: u16,
+        data: [u8; 256],
+    }
+
+    extern "C" fn receive(list: *const PacketList, context: *mut c_void, _: *mut c_void) {
+        unsafe {
+            let packet = &*list.cast::<ReceivedPacket>();
+            if packet.packet_count != 0 && usize::from(packet.length) <= packet.data.len() {
+                let tx = &*context.cast::<Sender<Vec<u8>>>();
+                let _ = tx.send(packet.data[..usize::from(packet.length)].to_vec());
+            }
+        }
+    }
+
+    #[ignore = "requires a running CoreMIDI server"]
+    #[test]
+    fn sends_exact_sysex_to_a_virtual_port() {
+        let output = MidiOutput::open().expect("create CoreMIDI output");
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let mut endpoint = 0;
+        let mut tx = Box::new(tx);
+        unsafe {
+            let name =
+                CFStringCreateWithCString(ptr::null(), c"tram8 loopback test".as_ptr(), UTF8);
+            assert!(!name.is_null());
+            let status = MIDIDestinationCreate(
+                output.client,
+                name,
+                receive,
+                (&mut *tx as *mut Sender<Vec<u8>>).cast(),
+                &mut endpoint,
+            );
+            CFRelease(name);
+            assert_eq!(status, 0);
+            let bytes = [0xf0, 0x7d, 0x27, 0xf7];
+            let sent = output.send(endpoint, &bytes);
+            let received = rx.recv_timeout(Duration::from_secs(2));
+            MIDIEndpointDispose(endpoint);
+            assert!(sent);
+            assert_eq!(received.unwrap(), bytes);
         }
     }
 }
