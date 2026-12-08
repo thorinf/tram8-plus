@@ -53,12 +53,12 @@ pub fn denormalize(field: usize, value: f64) -> i32 {
 
 pub fn encode(gates: [Gate; GATES]) -> [u8; STATE_BYTES] {
     let mut bytes = [0; STATE_BYTES];
-    for (out, word) in bytes.chunks_exact_mut(4).zip(
+    for (out, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(
         STATE_HEADER
             .into_iter()
             .chain(gates.into_iter().flat_map(|g| g.0)),
     ) {
-        out.copy_from_slice(&word.to_le_bytes());
+        *out = word.to_le_bytes();
     }
     bytes
 }
@@ -67,9 +67,11 @@ pub fn decode(bytes: &[u8]) -> Option<[Gate; GATES]> {
     let (bytes, stride) = match bytes.len() {
         STATE_BYTES
             if bytes[..8]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .zip(STATE_HEADER)
-                .all(|(bytes, word)| bytes == word.to_le_bytes()) =>
+                .all(|(&bytes, word)| bytes == word.to_le_bytes()) =>
         {
             (&bytes[8..], 20)
         }
@@ -79,8 +81,8 @@ pub fn decode(bytes: &[u8]) -> Option<[Gate; GATES]> {
     };
     let mut gates = defaults();
     for (gate, words) in gates.iter_mut().zip(bytes.chunks_exact(stride)) {
-        for (field, bytes) in words.chunks_exact(4).enumerate() {
-            let value = i32::from_le_bytes(bytes.try_into().ok()?);
+        for (field, &word) in words.as_chunks::<4>().0.iter().enumerate() {
+            let value = i32::from_le_bytes(word);
             gate.0[field] = match field {
                 0 | 3 => value.clamp(-1, 15),
                 1 => value.clamp(-1, 127),
@@ -441,7 +443,9 @@ mod tests {
         assert_eq!(decode(&versioned), Some(gates));
         assert_eq!(decode(&versioned[8..]), Some(gates));
         let legacy = versioned[8..]
-            .chunks_exact(20)
+            .as_chunks::<20>()
+            .0
+            .iter()
             .flat_map(|gate| &gate[..12])
             .copied()
             .collect::<Vec<_>>();

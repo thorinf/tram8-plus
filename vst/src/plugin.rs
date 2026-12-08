@@ -59,14 +59,17 @@ unsafe fn read_state(state: *mut IBStream) -> Option<[Gate; GATES]> {
         } else {
             160
         };
-        for word in bytes[4..end].chunks_exact_mut(4) {
+        for word in bytes[4..end].as_chunks_mut::<4>().0 {
             if stream.read(word.as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
                 return None;
             }
         }
         return decode(&bytes[..end]);
     }
-    for word in bytes.get_mut(..len)?.chunks_exact_mut(4) {
+    let (words, []) = bytes.get_mut(..len)?.as_chunks_mut::<4>() else {
+        return None;
+    };
+    for word in words {
         if stream.read(word.as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
             return None;
         }
@@ -78,7 +81,7 @@ unsafe fn write_state(state: *mut IBStream, gates: [Gate; GATES]) -> tresult {
     let Some(stream) = ComRef::from_raw(state) else {
         return kInvalidArgument;
     };
-    for word in encode(gates).chunks_exact_mut(4) {
+    for word in encode(gates).as_chunks_mut::<4>().0 {
         let mut written = 0;
         if stream.write(word.as_mut_ptr().cast(), 4, &mut written) != kResultOk || written != 4 {
             return kResultFalse;
