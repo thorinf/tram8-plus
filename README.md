@@ -42,7 +42,8 @@ Requires `avr-gcc` toolchain. See `firmware/Makefile`.
 
 ### VST3 Plugin (macOS)
 
-Requires Rust, Xcode, and its Metal toolchain. If Command Line Tools are selected,
+Requires rustup, Xcode, and its Metal toolchain. Rustup selects the compiler,
+rustfmt, and Clippy versions from `rust-toolchain.toml`. If Command Line Tools are selected,
 prefix the commands with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
 
 ```sh

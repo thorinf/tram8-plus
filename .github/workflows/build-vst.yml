@@ -7,6 +7,7 @@ on:
       - 'vst/**'
       - 'protocol/**'
       - 'VERSION'
+      - 'rust-toolchain.toml'
       - '.github/workflows/build-vst.yml'
 
 permissions:
@@ -21,7 +22,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustc --version
 
       - name: Build
         run: make -C vst
