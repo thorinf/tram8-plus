@@ -42,10 +42,19 @@ Requires `avr-gcc` toolchain. See `firmware/Makefile`.
 
 ### VST3 Plugin (macOS)
 
+Requires Rust, Xcode, and its Metal toolchain. If Command Line Tools are selected,
+prefix the commands with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
+
 ```sh
-cmake -S vst -B vst/build -DCMAKE_BUILD_TYPE=Release
-cmake --build vst/build --config Release
+make -C vst
+make -C vst test lint
+make -C vst preview
 ```
+
+The signed bundle is at `vst/build/tram8-bridge.vst3`. The preview opens the
+same editor in a standalone window for layout and control checks.
+The build applies a pinned GPUI AppKit patch so the editor can render inside a
+DAW view using the host's event loop.
 
 ## Project Structure
 
@@ -53,6 +62,5 @@ cmake --build vst/build --config Release
 firmware/       AVR firmware (C)
 protocol/       Shared SysEx message definitions
 vst/
-  source/       VST3 plugin + embedded UI (C++/ObjC++)
-  external/     VST3 SDK (submodule)
+  src/          VST3 plugin, MIDI engine and GPUI editor (Rust)
 ```

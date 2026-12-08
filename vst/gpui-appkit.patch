@@ -1,0 +1,346 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -127,6 +127,11 @@
+ /// Represents an application before it is fully launched. Once your app is
+ /// configured, you'll start the app with `App::run`.
+ impl Application {
++    /// Run an update on the main thread of an existing AppKit application.
++    #[cfg(target_os = "macos")]
++    pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
++        self.0.borrow_mut().update(f)
++    }
+     /// Builds an app with the given asset source.
+     #[allow(clippy::new_without_default)]
+     pub fn new() -> Self {
+@@ -975,6 +980,24 @@
+         })
+     }
+ 
++    /// Create a drawable child view in a host-owned NSView.
++    ///
++    /// # Safety
++    /// The parent must point to a live AppKit NSView on the main thread.
++    #[cfg(target_os = "macos")]
++    pub unsafe fn open_embedded_window<V: 'static + Render>(
++        &mut self,
++        mut options: crate::WindowOptions,
++        parent: *mut std::ffi::c_void,
++        build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
++    ) -> anyhow::Result<WindowHandle<V>> {
++        options.show = false;
++        options.focus = false;
++        options.titlebar = None;
++        options.tabbing_identifier = None;
++        crate::platform::with_tram8_parent(parent, || self.open_window(options, build))
++    }
++
+     /// Instructs the platform to activate the application by bringing it to the foreground.
+     pub fn activate(&self, ignoring_other_apps: bool) {
+         self.platform.activate(ignoring_other_apps);
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -1860,3 +1860,5 @@
+         }
+     }
+ }
++#[cfg(target_os = "macos")]
++pub(crate) use mac::with_tram8_parent;
+--- a/src/platform/mac/window.rs
++++ b/src/platform/mac/window.rs
+@@ -53,6 +53,21 @@
+ use util::ResultExt;
+ 
+ const WINDOW_STATE_IVAR: &str = "windowState";
++
++thread_local! {
++    static TRAM8_PARENT: Cell<id> = const { Cell::new(nil) };
++}
++
++pub(crate) fn with_tram8_parent<R>(parent: *mut c_void, build: impl FnOnce() -> R) -> R {
++    struct Reset(id);
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            TRAM8_PARENT.set(self.0);
++        }
++    }
++    let _reset = Reset(TRAM8_PARENT.replace(parent.cast()));
++    build()
++}
+ 
+ static mut WINDOW_CLASS: *const Class = ptr::null();
+ static mut PANEL_CLASS: *const Class = ptr::null();
+@@ -105,12 +120,20 @@
+ #[ctor]
+ unsafe fn build_classes() {
+     unsafe {
+-        WINDOW_CLASS = build_window_class("GPUIWindow", class!(NSWindow));
+-        PANEL_CLASS = build_window_class("GPUIPanel", class!(NSPanel));
++        WINDOW_CLASS = build_window_class("Tram8GPUIWindow", class!(NSWindow));
++        PANEL_CLASS = build_window_class("Tram8GPUIPanel", class!(NSPanel));
+         VIEW_CLASS = {
+-            let mut decl = ClassDecl::new("GPUIView", class!(NSView)).unwrap();
++            let mut decl = ClassDecl::new("Tram8GPUIView", class!(NSView)).unwrap();
+             decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
+             unsafe {
++                decl.add_method(
++                    sel!(viewDidMoveToWindow),
++                    embedded_view_moved as extern "C" fn(&Object, Sel),
++                );
++                decl.add_method(
++                    sel!(acceptsFirstResponder),
++                    yes as extern "C" fn(&Object, Sel) -> BOOL,
++                );
+                 decl.add_method(sel!(dealloc), dealloc_view as extern "C" fn(&Object, Sel));
+ 
+                 decl.add_method(
+@@ -253,7 +276,7 @@
+             decl.register()
+         };
+         BLURRED_VIEW_CLASS = {
+-            let mut decl = ClassDecl::new("BlurredView", class!(NSVisualEffectView)).unwrap();
++            let mut decl = ClassDecl::new("Tram8GPUIBlurredView", class!(NSVisualEffectView)).unwrap();
+             unsafe {
+                 decl.add_method(
+                     sel!(initWithFrame:),
+@@ -386,6 +409,7 @@
+ }
+ 
+ struct MacWindowState {
++    embedded: bool,
+     handle: AnyWindowHandle,
+     executor: ForegroundExecutor,
+     native_window: id,
+@@ -422,6 +446,14 @@
+ }
+ 
+ impl MacWindowState {
++    fn appkit_window(&self) -> id {
++        if self.embedded {
++            unsafe { msg_send![self.native_view.as_ptr(), window] }
++        } else {
++            self.native_window
++        }
++    }
++
+     fn move_traffic_light(&self) {
+         if let Some(traffic_light_position) = self.traffic_light_position {
+             if self.is_fullscreen() {
+@@ -475,16 +507,20 @@
+ 
+     fn start_display_link(&mut self) {
+         self.stop_display_link();
+-        unsafe {
+-            if !self
+-                .native_window
++        let window = self.appkit_window();
++        if window == nil {
++            return;
++        }
++        unsafe {
++            if !self.embedded && !window
+                 .occlusionState()
+                 .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
+             {
+                 return;
+             }
+         }
+-        let display_id = unsafe { display_id_for_screen(self.native_window.screen()) };
++        let screen = unsafe { window.screen() };
++        let display_id = if screen == nil { MacDisplay::primary().0 } else { unsafe { display_id_for_screen(screen) } };
+         if let Some(mut display_link) =
+             DisplayLink::new(display_id, self.native_view.as_ptr() as *mut c_void, step).log_err()
+         {
+@@ -537,13 +573,12 @@
+     }
+ 
+     fn content_size(&self) -> Size<Pixels> {
+-        let NSSize { width, height, .. } =
+-            unsafe { NSView::frame(self.native_window.contentView()) }.size;
++        let NSSize { width, height, .. } = unsafe { NSView::frame(self.native_view.as_ptr()) }.size;
+         size(px(width as f32), px(height as f32))
+     }
+ 
+     fn scale_factor(&self) -> f32 {
+-        get_scale_factor(self.native_window)
++        get_scale_factor(self.appkit_window())
+     }
+ 
+     fn titlebar_height(&self) -> Pixels {
+@@ -589,11 +624,11 @@
+         unsafe {
+             let pool = NSAutoreleasePool::new(nil);
+ 
++            let parent = TRAM8_PARENT.replace(nil);
++            let embedded = parent != nil;
+             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
+-            if allows_automatic_window_tabbing {
+-                let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: YES];
+-            } else {
+-                let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: NO];
++            if !embedded {
++                let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: allows_automatic_window_tabbing as BOOL];
+             }
+ 
+             let mut style_mask;
+@@ -683,6 +718,7 @@
+             assert!(!native_view.is_null());
+ 
+             let mut window = Self(Arc::new(Mutex::new(MacWindowState {
++                embedded,
+                 handle,
+                 executor,
+                 native_window,
+@@ -772,6 +808,22 @@
+             setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawDuringViewResize
+             ];
+ 
++            if embedded {
++                let tracking: id = msg_send![class!(NSTrackingArea), alloc];
++                let tracking: id = msg_send![tracking,
++                    initWithRect: NSView::bounds(native_view)
++                    options: NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect
++                    owner: native_view
++                    userInfo: nil
++                ];
++                let _: () = msg_send![native_view, addTrackingArea: tracking.autorelease()];
++                let frame = NSRect::new(NSPoint::new(0., 0.), window_rect.size);
++                let _: () = msg_send![native_view, setFrame: frame];
++                let _: () = msg_send![parent, addSubview: native_view];
++                // MacWindow owns the allocation until it removes the view.
++                pool.drain();
++                return window;
++            }
+             content_view.addSubview_(native_view.autorelease());
+             native_window.makeFirstResponder_(native_view);
+ 
+@@ -939,6 +991,16 @@
+             this.native_window.setDelegate_(nil);
+         }
+         this.input_handler.take();
++        if this.embedded {
++            let view = this.native_view.as_ptr();
++            drop(this);
++            unsafe {
++                let _: () = msg_send![view, removeFromSuperview];
++                let _: () = msg_send![view, release];
++                let _: () = msg_send![window, release];
++            }
++            return;
++        }
+         this.executor
+             .spawn(async move {
+                 unsafe {
+@@ -969,14 +1031,21 @@
+ 
+     fn resize(&mut self, size: Size<Pixels>) {
+         let this = self.0.lock();
+-        let window = this.native_window;
++        let state = Arc::downgrade(&self.0);
+         this.executor
+             .spawn(async move {
++                let Some(state) = state.upgrade() else { return; };
++                let window = state.lock().native_window;
+                 unsafe {
+-                    window.setContentSize_(NSSize {
++                    let old = NSWindow::frame(window);
++                    let content = NSRect::new(NSPoint::new(0., 0.), NSSize {
+                         width: size.width.0 as f64,
+                         height: size.height.0 as f64,
+                     });
++                    let mut frame: NSRect = msg_send![window, frameRectForContentRect: content];
++                    frame.origin = old.origin;
++                    frame.origin.y += old.size.height - frame.size.height;
++                    let _: () = msg_send![window, setFrame: frame display: YES animate: NO];
+                 }
+             })
+             .detach();
+@@ -1071,13 +1140,13 @@
+     }
+ 
+     fn mouse_position(&self) -> Point<Pixels> {
+-        let position = unsafe {
+-            self.0
+-                .lock()
+-                .native_window
+-                .mouseLocationOutsideOfEventStream()
+-        };
+-        convert_mouse_position(position, self.content_size().height)
++        let state = self.0.lock();
++        let window = state.appkit_window();
++        if window == nil {
++            return point(px(-1.), px(-1.));
++        }
++        let position = unsafe { window.mouseLocationOutsideOfEventStream() };
++        state.local_mouse_position(position)
+     }
+ 
+     fn modifiers(&self) -> Modifiers {
+@@ -1222,7 +1291,7 @@
+     }
+ 
+     fn is_active(&self) -> bool {
+-        unsafe { self.0.lock().native_window.isKeyWindow() == YES }
++        unsafe { self.0.lock().appkit_window().isKeyWindow() == YES }
+     }
+ 
+     // is_hovered is unused on macOS. See Window::is_window_hovered.
+@@ -1568,6 +1637,9 @@
+ }
+ 
+ fn get_scale_factor(native_window: id) -> f32 {
++    if native_window == nil {
++        return 2.0;
++    }
+     let factor = unsafe {
+         let screen: id = msg_send![native_window, screen];
+         if screen.is_null() {
+@@ -1782,6 +1854,23 @@
+     let event = unsafe { PlatformInput::from_native(native_event, Some(window_height)) };
+ 
+     if let Some(mut event) = event {
++        if lock.embedded {
++            let position = lock.local_mouse_position(unsafe { native_event.locationInWindow() });
++            match &mut event {
++                PlatformInput::MouseDown(event) => event.position = position,
++                PlatformInput::MouseUp(event) => event.position = position,
++                PlatformInput::MouseMove(event) => event.position = position,
++                PlatformInput::MouseExited(event) => event.position = position,
++                PlatformInput::ScrollWheel(event) => event.position = position,
++                _ => {}
++            }
++            if matches!(event, PlatformInput::MouseDown(_)) {
++                let window = lock.appkit_window();
++                drop(lock);
++                unsafe { window.makeFirstResponder_(this as *const Object as id); }
++                lock = window_state.lock();
++            }
++        }
+         match &mut event {
+             PlatformInput::MouseDown(
+                 event @ MouseDownEvent {
+@@ -1901,6 +1990,25 @@
+             callback(event);
+             window_state.lock().event_callback = Some(callback);
+         }
++    }
++}
++
++impl MacWindowState {
++    fn local_mouse_position(&self, position: NSPoint) -> Point<Pixels> {
++        let position = if self.embedded {
++            unsafe { msg_send![self.native_view.as_ptr(), convertPoint: position fromView: nil] }
++        } else {
++            position
++        };
++        convert_mouse_position(position, self.content_size().height)
++    }
++}
++
++extern "C" fn embedded_view_moved(this: &Object, _: Sel) {
++    let state = unsafe { get_window_state(this) };
++    let mut lock = state.lock();
++    if lock.embedded {
++        lock.start_display_link();
+     }
+ }
+ 

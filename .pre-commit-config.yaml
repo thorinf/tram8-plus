@@ -3,6 +3,7 @@ repos:
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
+        exclude: '\.patch$'
       - id: end-of-file-fixer
       - id: check-yaml
       - id: check-toml
@@ -29,6 +30,12 @@ repos:
 
   - repo: local
     hooks:
+      - id: rustfmt
+        name: rustfmt
+        entry: rustfmt --edition 2021 --config skip_children=true
+        language: system
+        types: [rust]
+
       - id: no-hardcoded-paths
         name: no hardcoded paths
         language: pygrep
