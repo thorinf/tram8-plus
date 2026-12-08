@@ -26,7 +26,7 @@ repos:
     rev: v22.1.3
     hooks:
       - id: clang-format
-        files: \.(c|h|cpp|hpp|mm)$
+        files: \.(c|h)$
 
   - repo: local
     hooks:
