@@ -27,10 +27,17 @@ const MODE_COLORS: [u32; 4] = [0x64c67b, 0x77b4e8, 0xe1b478, MUTED];
 const COLUMNS: [&str; 6] = ["#", "Ch", "Note", "DAC", "DAC Ch", "DAC Val"];
 type Resize = dyn Fn(i32, &mut Window, &mut Context<Editor>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Closed,
+    Settings,
+    Picker(usize, usize),
+}
+
 struct Editor {
     state: Arc<EditorState>,
-    editing: Option<(usize, usize)>,
-    settings_open: bool,
+    panel: Panel,
+    requested_panel: Panel,
     ports: Vec<(u32, String)>,
     gates: [Gate; GATES],
     endpoint: u32,
@@ -54,6 +61,7 @@ impl Editor {
             }
         };
         cx.spawn_in(window, poll).detach();
+        cx.observe_window_bounds(window, Self::apply_panel).detach();
         let focus = cx.focus_handle();
         window.focus(&focus);
         let gates = *state.gates.lock().unwrap();
@@ -61,8 +69,8 @@ impl Editor {
         let sysex_mode = state.sysex_mode();
         Self {
             state,
-            editing: None,
-            settings_open: false,
+            panel: Panel::Closed,
+            requested_panel: Panel::Closed,
             ports: midi::destinations(),
             gates,
             endpoint,
@@ -98,30 +106,43 @@ impl Editor {
         }
     }
 
-    fn redraw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let height = if self.settings_open {
-            HEIGHT + (self.ports.len() as i32 + 1).min(9) * 24 + 60
-        } else {
-            match self.editing.map(|(_, field)| field) {
-                Some(1) => HEIGHT + 278,
-                Some(4) => HEIGHT + 196,
-                Some(_) => HEIGHT + 48,
-                None => HEIGHT,
+    fn panel_height(&self, panel: Panel) -> i32 {
+        HEIGHT
+            + match panel {
+                Panel::Closed => 0,
+                Panel::Settings => (self.ports.len() as i32 + 1).min(9) * 24 + 60,
+                Panel::Picker(_, 1) => 278,
+                Panel::Picker(_, 4) => 196,
+                Panel::Picker(..) => 48,
             }
-        };
-        (self.resize.clone())(height, window, cx);
-        cx.notify();
     }
 
-    fn toggle(&mut self, gate: usize, field: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let current = Some((gate, field));
-        self.editing = if self.editing == current {
-            None
+    fn apply_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The host may paint between the request and the native view changing size.
+        if self.panel != self.requested_panel
+            && window.viewport_size().height == px(self.panel_height(self.requested_panel) as f32)
+        {
+            self.panel = self.requested_panel;
+            cx.notify();
+        }
+    }
+
+    fn show_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        self.requested_panel = panel;
+        self.apply_panel(window, cx);
+        (self.resize.clone())(self.panel_height(panel), window, cx);
+    }
+
+    fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = if self.requested_panel == panel {
+            Panel::Closed
         } else {
-            current
+            panel
         };
-        self.settings_open = false;
-        self.redraw(window, cx);
+        if panel == Panel::Settings {
+            self.ports = midi::destinations();
+        }
+        self.show_panel(panel, window, cx);
     }
 
     fn set(&mut self, gate: usize, field: usize, value: i32, cx: &mut Context<Self>) {
@@ -133,7 +154,7 @@ impl Editor {
     fn row(&self, gate: usize, cx: &Context<Self>) -> impl IntoElement {
         let values = self.gates[gate].0;
         let mode = values[2] as usize;
-        let selected = self.editing.is_some_and(|(i, _)| i == gate);
+        let selected = matches!(self.panel, Panel::Picker(i, _) if i == gate);
         div()
             .h(px(28.))
             .flex()
@@ -154,7 +175,8 @@ impl Editor {
                     return div().flex_1().into_any_element();
                 }
                 let color = if field >= 2 { MODE_COLORS[mode] } else { TEXT };
-                let editing = self.editing == Some((gate, field));
+                let picker = Panel::Picker(gate, field);
+                let editing = self.panel == picker;
                 tile(
                     engine::label(field, value),
                     if editing { 0x444444 } else { CELL },
@@ -167,12 +189,11 @@ impl Editor {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if field == 2 {
                         this.set(gate, field, (value + 1) % 4, cx);
-                        if this.editing.is_some_and(|(i, f)| i == gate && f >= 3) {
-                            this.editing = None;
-                            this.redraw(window, cx);
+                        if matches!(this.requested_panel, Panel::Picker(i, f) if i == gate && f >= 3) {
+                            this.show_panel(Panel::Closed, window, cx);
                         }
                     } else {
-                        this.toggle(gate, field, window, cx);
+                        this.toggle_panel(picker, window, cx);
                     }
                 }))
                 .into_any_element()
@@ -266,7 +287,6 @@ impl Render for Editor {
             .id("editor")
             .track_focus(&self.focus)
             .size_full()
-            .when(self.settings_open, |d| d.overflow_y_scroll())
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Menlo")
@@ -274,11 +294,8 @@ impl Render for Editor {
             .px(px(16.))
             .py(px(12.))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && (this.settings_open || this.editing.is_some())
-                {
-                    this.settings_open = false;
-                    this.editing = None;
-                    this.redraw(window, cx);
+                if event.keystroke.key == "escape" && this.requested_panel != Panel::Closed {
+                    this.show_panel(Panel::Closed, window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -318,16 +335,11 @@ impl Render for Editor {
                                     .ml(px(6.))
                                     .px(px(4.))
                                     .rounded(px(3.))
-                                    .when(self.settings_open, |d| d.bg(rgb(CELL)))
+                                    .when(self.panel == Panel::Settings, |d| d.bg(rgb(CELL)))
                                     .hover(|s| s.bg(rgb(CELL)))
                                     .child("Settings")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings_open = !this.settings_open;
-                                        this.editing = None;
-                                        if this.settings_open {
-                                            this.ports = midi::destinations();
-                                        }
-                                        this.redraw(window, cx);
+                                        this.toggle_panel(Panel::Settings, window, cx);
                                     })),
                             ),
                     ),
@@ -355,11 +367,10 @@ impl Render for Editor {
                     .gap(px(2.))
                     .children((0..GATES).map(|gate| self.row(gate, cx))),
             )
-            .when_some(self.editing, |d, (gate, field)| {
-                d.child(self.picker(gate, field, cx))
-            })
-            .when(self.settings_open, |d| {
-                d.child(
+            .map(|d| match self.panel {
+                Panel::Closed => d,
+                Panel::Picker(gate, field) => d.child(self.picker(gate, field, cx)),
+                Panel::Settings => d.child(
                     div()
                         .pt(px(10.))
                         .flex()
@@ -396,31 +407,44 @@ impl Render for Editor {
                                 )),
                         )
                         .child(div().text_color(rgb(MUTED)).child("MIDI Output"))
-                        .children(
-                            std::iter::once((0, "(none)"))
-                                .chain(self.ports.iter().map(|(id, name)| (*id, name.as_str())))
-                                .map(|(endpoint, name)| {
-                                    let active = endpoint == self.endpoint;
-                                    tile(
-                                        name.to_owned(),
-                                        if active { ORANGE } else { CELL },
-                                        if active { BG } else { TEXT },
-                                    )
-                                    .id(("port", endpoint as usize))
-                                    .h(px(22.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x454545)))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.state.select(endpoint);
-                                            this.endpoint = endpoint;
-                                            this.settings_open = false;
-                                            this.redraw(window, cx);
-                                        },
-                                    ))
-                                }),
+                        .child(
+                            div()
+                                .id("midi-outputs")
+                                .max_h(px(9. * 24.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .children(
+                                    std::iter::once((0, "(none)"))
+                                        .chain(
+                                            self.ports
+                                                .iter()
+                                                .map(|(id, name)| (*id, name.as_str())),
+                                        )
+                                        .map(|(endpoint, name)| {
+                                            let active = endpoint == self.endpoint;
+                                            tile(
+                                                name.to_owned(),
+                                                if active { ORANGE } else { CELL },
+                                                if active { BG } else { TEXT },
+                                            )
+                                            .id(("port", endpoint as usize))
+                                            .h(px(22.))
+                                            .flex_none()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(0x454545)))
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.state.select(endpoint);
+                                                    this.endpoint = endpoint;
+                                                    this.show_panel(Panel::Closed, window, cx);
+                                                }),
+                                            )
+                                        }),
+                                ),
                         ),
-                )
+                ),
             })
     }
 }
@@ -462,7 +486,8 @@ pub fn preview() {
 struct ViewFrame {
     frame: Cell<*mut IPlugFrame>,
     view: Cell<*mut IPlugView>,
-    requested_height: Cell<i32>,
+    height: Cell<i32>,
+    pending_height: Cell<Option<i32>>,
 }
 
 struct Mounted {
@@ -474,7 +499,6 @@ struct PlugView {
     state: Arc<EditorState>,
     frame: Rc<ViewFrame>,
     mounted: RefCell<Option<Mounted>>,
-    height: Cell<i32>,
 }
 
 thread_local! {
@@ -488,13 +512,13 @@ pub(crate) fn create(state: Arc<EditorState>) -> *mut IPlugView {
     let frame = Rc::new(ViewFrame {
         frame: Cell::new(ptr::null_mut()),
         view: Cell::new(ptr::null_mut()),
-        requested_height: Cell::new(HEIGHT),
+        height: Cell::new(HEIGHT),
+        pending_height: Cell::new(None),
     });
     let wrapper = ComWrapper::new(PlugView {
         state,
         frame: frame.clone(),
         mounted: RefCell::new(None),
-        height: Cell::new(HEIGHT),
     });
     let view = wrapper.to_com_ptr::<IPlugView>().unwrap().into_raw();
     frame.view.set(view);
@@ -526,6 +550,7 @@ fn native_view(window: &Window) -> Option<id> {
 
 impl PlugView {
     fn unmount(&self) {
+        self.frame.pending_height.set(None);
         let mounted = self.mounted.borrow_mut().take();
         if let Some(Mounted { mut app, window }) = mounted {
             let _ = window.update(&mut app, |_, window, _| {
@@ -562,7 +587,7 @@ impl IPlugViewTrait for PlugView {
         self.unmount();
         self.state.query_port();
         let opts = WindowOptions {
-            window_bounds: Some(bounds(self.height.get())),
+            window_bounds: Some(bounds(self.frame.height.get())),
             show: false,
             focus: false,
             ..Default::default()
@@ -571,19 +596,28 @@ impl IPlugViewTrait for PlugView {
             app.update(|cx| {
                 let handle = cx
                     .open_embedded_window(opts, parent, |window, cx| {
+                        if let Some(view) = native_view(window) {
+                            // VST3 onSize owns the child size while the host resizes its container.
+                            let _: () = msg_send![view, setAutoresizingMask: 0usize];
+                        }
                         cx.new(|cx| {
                             Editor::new(self.state.clone(), window, cx, {
                                 let frame = self.frame.clone();
                                 move |height, _, cx| {
-                                    frame.requested_height.set(height);
+                                    let pending = (height != frame.height.get()).then_some(height);
+                                    let previous = frame.pending_height.replace(pending);
+                                    if previous.is_some() || pending.is_none() {
+                                        return;
+                                    }
                                     let frame = frame.clone();
                                     // A host may call onSize synchronously from resizeView.
                                     cx.foreground_executor()
                                         .spawn(async move {
+                                            let Some(height) = frame.pending_height.take() else {
+                                                return;
+                                            };
                                             let view = frame.view.get();
-                                            if !view.is_null()
-                                                && frame.requested_height.get() == height
-                                            {
+                                            if !view.is_null() && height != frame.height.get() {
                                                 unsafe {
                                                     if let Some(host) =
                                                         ComRef::from_raw(frame.frame.get())
@@ -617,7 +651,6 @@ impl IPlugViewTrait for PlugView {
             return kResultFalse;
         }
         self.unmount();
-        self.frame.requested_height.set(HEIGHT);
         kResultOk
     }
     unsafe fn onWheel(&self, _: f32) -> tresult {
@@ -633,7 +666,7 @@ impl IPlugViewTrait for PlugView {
         let Some(out) = out.as_mut() else {
             return kInvalidArgument;
         };
-        *out = rect(self.height.get());
+        *out = rect(self.frame.height.get());
         kResultOk
     }
     unsafe fn onSize(&self, new: *mut ViewRect) -> tresult {
@@ -641,7 +674,7 @@ impl IPlugViewTrait for PlugView {
             return kInvalidArgument;
         };
         let height = new.bottom.saturating_sub(new.top).clamp(HEIGHT, 800);
-        self.height.set(height);
+        self.frame.height.set(height);
         let view = self.mounted.borrow_mut().as_mut().and_then(|m| {
             m.window
                 .update(&mut m.app, |_, window, _| native_view(window))
@@ -649,7 +682,8 @@ impl IPlugViewTrait for PlugView {
                 .flatten()
         });
         if let Some(view) = view {
-            let _: () = msg_send![view, setFrame: NSRect::new(NSPoint::new(0., 0.), NSSize::new(f64::from(WIDTH), f64::from(height)))];
+            let _: () =
+                msg_send![view, setFrameSize: NSSize::new(f64::from(WIDTH), f64::from(height))];
         }
         kResultOk
     }
@@ -692,14 +726,28 @@ pub fn smoke() {
 
     struct HostFrame {
         height: Cell<i32>,
+        requests: Cell<usize>,
+        parent: id,
     }
     impl Class for HostFrame {
         type Interfaces = (IPlugFrame,);
     }
     impl IPlugFrameTrait for HostFrame {
         unsafe fn resizeView(&self, view: *mut IPlugView, size: *mut ViewRect) -> tresult {
+            self.requests.set(self.requests.get() + 1);
+            let view = ComRef::from_raw(view).unwrap();
+            let mut previous = rect(0);
+            assert_eq!(view.getSize(&mut previous), kResultOk);
+            let children: id = msg_send![self.parent, subviews];
+            let child: id = msg_send![children, objectAtIndex: 0usize];
+            let _: () = msg_send![self.parent, setFrameSize: NSSize::new(f64::from(WIDTH), f64::from((*size).bottom))];
+            let frame: NSRect = msg_send![child, frame];
+            assert_eq!(frame.size.height, f64::from(previous.bottom));
             self.height.set((*size).bottom);
-            ComRef::from_raw(view).unwrap().onSize(size)
+            assert_eq!(view.onSize(size), kResultOk);
+            let frame: NSRect = msg_send![child, frame];
+            assert_eq!(frame.size.height, f64::from((*size).bottom));
+            kResultOk
         }
     }
 
@@ -741,6 +789,8 @@ pub fn smoke() {
         let view = ComPtr::from_raw(create(state.clone())).unwrap();
         let host = ComWrapper::new(HostFrame {
             height: Cell::new(0),
+            requests: Cell::new(0),
+            parent,
         });
         let frame = host.to_com_ptr::<IPlugFrame>().unwrap();
         assert_eq!(view.setFrame(frame.as_ptr()), kResultOk);
@@ -777,16 +827,26 @@ pub fn smoke() {
             click(window, child, 185., 78.);
             run_events();
             assert_eq!(host.height.get(), HEIGHT + 278);
+            let resize_count = host.requests.get();
             click(window, child, 518., 24.);
             run_events();
             assert!(host.height.get() < HEIGHT + 278);
+            assert_eq!(host.requests.get(), resize_count + 1);
             click(window, child, 136., 322.);
             assert_eq!(state.sysex_mode(), SysExMode::Efficient);
             click(window, child, 216., 322.);
             assert_eq!(state.sysex_mode(), SysExMode::FixedSize);
+            run_events();
+            assert_eq!(host.requests.get(), resize_count + 1);
             click(window, child, 518., 24.);
             run_events();
             assert_eq!(host.height.get(), HEIGHT);
+            assert_eq!(host.requests.get(), resize_count + 2);
+            click(window, child, 518., 24.);
+            click(window, child, 518., 24.);
+            run_events();
+            assert_eq!(host.height.get(), HEIGHT);
+            assert_eq!(host.requests.get(), resize_count + 2);
             assert_eq!(view.removed(), kResultOk);
             assert_eq!(view.onSize(&mut rect(HEIGHT)), kResultOk);
             let views: id = msg_send![parent, subviews];
