@@ -30,8 +30,8 @@ test_midi_parser: test_midi_parser.c $(MIDI_PARSER_SRC)
 test_button: test_button.c $(UI_SRC)
 	$(CC) $(CFLAGS) -o $@ $^
 
-test_sysex: test_sysex.c
-	$(CC) $(CFLAGS) -o $@ $^
+test_sysex: test_sysex.c ../../protocol/tram8_sysex.h
+	$(CC) $(CFLAGS) -o $@ $<
 
 test_note_stack: test_note_stack.c $(NOTE_STACK_SRC)
 	$(CC) $(CFLAGS) -o $@ $^

@@ -263,7 +263,7 @@ static void handle_sysex(const uint8_t* buf, uint8_t len) {
 }
 
 static void sysex_mode_loop(void) {
-  uint8_t syx_buf[TRAM8_LEN_FULL];
+  uint8_t syx_buf[TRAM8_LEN_LEGACY_FULL];
   uint8_t syx_len = 0;
   uint8_t in_sysex = 0;
 
@@ -309,7 +309,7 @@ static void sysex_mode_loop(void) {
         continue;
       }
 
-      if (syx_len < TRAM8_LEN_FULL - 1) {
+      if (syx_len < sizeof(syx_buf) - 1) {
         syx_buf[syx_len++] = byte;
       } else {
         in_sysex = 0;

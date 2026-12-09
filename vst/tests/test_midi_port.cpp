@@ -1,7 +1,9 @@
-#include "processor.h"
 #include "../../protocol/tram8_sysex.h"
+#include "cids.h"
+#include "processor.h"
 #include "public.sdk/source/vst/hosting/eventlist.h"
 #include "public.sdk/source/vst/hosting/hostclasses.h"
+#include "public.sdk/source/vst/hosting/parameterchanges.h"
 
 #include <cassert>
 #include <cstdio>
@@ -108,6 +110,24 @@ int main() {
   selectPort(1);
   assert(processor.setActive(true) == kResultOk);
   assert(sent.size() == 1 && sent[0].destination == 11);
+
+  sent.clear();
+  selectPort(0);
+  ParameterChanges changes;
+  int32 index;
+  changes.addParameterData(tram8::kGateNoteBase, index)->addPoint(0, 13.0 / 128.0, index);
+  changes.addParameterData(tram8::kDacModeBase, index)->addPoint(0, 1.0 / 3.0, index);
+  events.clear();
+  note.noteOn.pitch = 12;
+  events.addEvent(note);
+  block.inputEvents = &events;
+  block.inputParameterChanges = &changes;
+  assert(processor.process(block) == kResultOk);
+  assert(sent.size() == 1 && sent[0].destination == 10);
+  assert(sent[0].bytes.size() == 19 && sent[0].bytes[2] == TRAM8_CMD_STATE_FULL);
+  assert(tram8_parse(sent[0].bytes.data(), sent[0].bytes.size(), &gates, dac, &form) == 0);
+  assert(form == TRAM8_FORM_FULL && gates == 1 && dac[0] == 0x333);
+
   processor.setActive(false);
   processor.terminate();
   std::puts("MIDI port handoff tests passed.");

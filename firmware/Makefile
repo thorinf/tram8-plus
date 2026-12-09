@@ -18,7 +18,7 @@ $(BUILD_DIR)/main.hex: $(BUILD_DIR)/main.elf
 	$(OBJCOPY) -j .text -j .data -O ihex $^ $@
 
 size: $(BUILD_DIR)/main.elf
-	$(SIZE) -C --mcu=atmega8a $^
+	$(SIZE) $^
 	@echo ""
 	@echo "Note: Stack usage analysis disabled with LTO (remove -flto to see stack details)"
 
