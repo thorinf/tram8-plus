@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- Rewrites the macOS VST3 bridge in Rust with a native GPUI editor.
+- Preserves existing project settings, including MIDI mappings and the Fixed size and Efficient SysEx modes.
+- Continues to work with firmware v1.1.0 and later.
+
 ## 1.1.1
 
 - Adds a Settings panel for MIDI output and SysEx updates.
