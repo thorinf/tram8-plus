@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- Adds a Settings panel for MIDI output and SysEx updates.
+- Defaults to fixed-size SysEx updates. Choose Efficient to use shorter messages when possible.
+
 ## 1.1.0 - 2026-12-09
 
 ### Firmware and SysEx
