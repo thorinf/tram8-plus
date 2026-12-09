@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0 - 2026-12-09
+
+### Firmware and SysEx
+
+- Packs all eight gates and eight 12-bit DAC values into a 19-byte full-state frame, saving one MIDI byte (0.32 ms) per full update.
+- Accepts the older 20-byte full-state frames. Install the new firmware before updating the VST3 bridge.
+- Makes MIDI learn cancellation restore the saved note mapping and allows entering note learn from SysEx mode.
+- Validates saved note mappings and rejects unsupported SysEx frame lengths.
+
+### VST3 Bridge
+
+- Keeps short gate pulses active for one audio block and respects DAC MIDI channel filters in CC mode.
+- Applies MIDI port changes on the processing thread and preserves the selected output when reopening the editor.
+- Keeps editor controls synchronized with host parameters and saves plugin state in a versioned format.
+
 ## 1.0.0 - 2026-05-17
 
 Initial public release of tram8+.
