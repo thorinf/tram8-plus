@@ -1,4 +1,5 @@
 pub const GATES: usize = 8;
+pub const FRAME_BYTES: usize = 19;
 pub const STATE_BYTES: usize = 168;
 pub const PARAM_BASES: [u32; 5] = [100, 200, 300, 400, 500];
 pub const CC_BASE: u32 = 600;
@@ -315,7 +316,7 @@ impl Engine {
         }
     }
 
-    pub fn frame(&self, buf: &mut [u8; 20]) -> Option<(usize, Output)> {
+    pub fn frame(&self, buf: &mut [u8; FRAME_BYTES]) -> Option<(usize, Output)> {
         let mut out = self.current;
         out.mask |= self.pulse.mask;
         for (gate, dac) in out.dac.iter_mut().enumerate() {
@@ -356,6 +357,21 @@ impl Engine {
             }
         }
         buf[3] = out.mask & 127;
+        if dac_changed && self.gates.iter().any(|g| g.0[2] == 1) {
+            buf[2] = 0x11;
+            for (&dac, byte) in out.dac.iter().zip(&mut buf[4..12]) {
+                *byte = (dac >> 5) as u8;
+            }
+            let low = out.dac.iter().enumerate().fold(0u64, |bits, (i, dac)| {
+                bits | (u64::from(dac & 31) << (5 * i))
+            });
+            for (i, byte) in buf[12..18].iter_mut().enumerate() {
+                *byte = ((low >> (7 * i)) & 127) as u8;
+            }
+            buf[17] |= (out.mask & 0x80) >> 2;
+            buf[18] = 0xf7;
+            return Some((FRAME_BYTES, out));
+        }
         buf[4] = out.mask >> 7;
         let mut end = 5;
         if dac_changed {
@@ -363,15 +379,6 @@ impl Engine {
                 *byte = (dac >> 5) as u8;
             }
             end = 13;
-            if self.gates.iter().any(|g| g.0[2] == 1) {
-                let low = out.dac.iter().enumerate().fold(0u64, |bits, (i, dac)| {
-                    bits | (u64::from(dac & 31) << (5 * i))
-                });
-                for (i, byte) in buf[13..19].iter_mut().enumerate() {
-                    *byte = ((low >> (7 * i)) & 127) as u8;
-                }
-                end = 19;
-            }
         }
         buf[end] = 0xf7;
         Some((end + 1, out))
@@ -387,7 +394,7 @@ mod tests {
     use super::*;
 
     fn send(engine: &mut Engine) -> Vec<u8> {
-        let mut bytes = [0; 20];
+        let mut bytes = [0; FRAME_BYTES];
         let (len, output) = engine.frame(&mut bytes).unwrap();
         engine.mark_sent(output);
         bytes[..len].to_vec()
@@ -414,7 +421,7 @@ mod tests {
         assert_eq!(send(&mut e)[3..6], [1, 0, 64]);
         e.begin_block();
         assert_eq!(send(&mut e)[3..6], [0, 0, 0]);
-        assert!(e.frame(&mut [0; 20]).is_none());
+        assert!(e.frame(&mut [0; FRAME_BYTES]).is_none());
     }
 
     #[test]
@@ -423,15 +430,32 @@ mod tests {
         e.param(300, 1.0 / 3.0, 0);
         e.param(301, 2.0 / 3.0, 0);
         e.param(401, 3.0 / 16.0, 0);
-        assert_eq!(send(&mut e).len(), 20);
+        assert_eq!(send(&mut e).len(), FRAME_BYTES);
         e.note(0, 40, 1.0);
         assert_eq!(send(&mut e), [0xf0, 0x7d, 0x50, 85, 10, 0xf7]);
         e.param(CC_BASE + 1, 1.0, 50);
-        assert!(e.frame(&mut [0; 20]).is_none());
+        assert!(e.frame(&mut [0; FRAME_BYTES]).is_none());
         e.param(CC_BASE + 2 * 128 + 1, 0.5, 0);
         assert_eq!(send(&mut e), [0xf0, 0x7d, 0x41, 64, 0xf7]);
         e.param(401, 0.0, 0);
         assert_eq!(send(&mut e), [0xf0, 0x7d, 0x41, 127, 0xf7]);
+    }
+
+    #[test]
+    fn full_frame_matches_firmware_wire_format() {
+        let mut e = Engine::default();
+        e.gates[0].0[2] = 1;
+        e.current = Output {
+            mask: 0xa5,
+            dac: [0, 0xfff, 0x123, 0x456, 0x789, 0xabc, 1, 0x800],
+        };
+        assert_eq!(
+            send(&mut e),
+            [
+                0xf0, 0x7d, 0x11, 0x25, 0, 0x7f, 9, 0x22, 0x3c, 0x55, 0, 0x40, 0x60, 0x1f, 0x6c,
+                0x44, 7, 0x20, 0xf7,
+            ]
+        );
     }
 
     #[test]

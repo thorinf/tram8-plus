@@ -171,7 +171,7 @@ impl Processing {
         let Some(midi) = self.midi.as_ref().filter(|_| endpoint != 0) else {
             return false;
         };
-        let mut frame = [0; 20];
+        let mut frame = [0; FRAME_BYTES];
         if let Some((len, out)) = self.engine.frame(&mut frame) {
             if midi.send(endpoint, &frame[..len]) {
                 self.engine.mark_sent(out);
