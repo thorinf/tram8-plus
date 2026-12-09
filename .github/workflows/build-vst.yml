@@ -7,6 +7,7 @@ on:
       - 'vst/**'
       - 'protocol/**'
       - 'VERSION'
+      - 'rust-toolchain.toml'
       - '.github/workflows/build-vst.yml'
 
 permissions:
@@ -21,17 +22,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Configure
-        run: cmake -S vst -B vst/build -DCMAKE_BUILD_TYPE=Release
+      - run: rustc --version
 
       - name: Build
-        run: cmake --build vst/build --target tram8-bridge --config Release
+        run: make -C vst
 
-      - name: Sign (ad-hoc)
-        run: codesign --force --deep -s - vst/build/VST3/Release/tram8-bridge.vst3
-
-      - name: Run tests
-        run: make -C vst/tests test
+      - name: Test and lint
+        run: make -C vst test lint

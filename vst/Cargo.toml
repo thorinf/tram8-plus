@@ -1,0 +1,29 @@
+[package]
+name = "tram8-bridge"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["editor"]
+editor = ["dep:gpui", "dep:cocoa", "dep:objc", "dep:raw-window-handle"]
+
+[dependencies]
+vst3 = "0.3.0"
+
+[patch.crates-io]
+gpui = { path = "build/vendor/gpui-0.2.2" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
+cocoa = { version = "0.26", optional = true }
+objc = { version = "0.2", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+
+[[bin]]
+name = "tram8-preview"
+path = "src/preview.rs"
+required-features = ["editor"]
