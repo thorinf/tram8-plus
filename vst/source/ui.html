@@ -18,6 +18,18 @@ header {
 }
 .title { font-size: 16px; font-weight: bold; color: #fff; }
 .header-right { display: flex; align-items: center; gap: 10px; }
+#settings-button {
+  border: 0; border-radius: 3px; background: transparent; color: inherit;
+  cursor: pointer; font: inherit; font-size: 10px; padding: 4px 6px;
+}
+#settings-button:hover, #settings-button[aria-expanded="true"] { background: #2d2d2d; color: #ddd; }
+#settings {
+  margin: 0 16px 10px; padding: 8px 10px; border: 1px solid #333; border-radius: 4px;
+  display: grid; grid-template-columns: 110px minmax(0, 1fr); align-items: center; gap: 6px 10px;
+  background: #252528; font-size: 10px;
+}
+#settings[hidden] { display: none; }
+#settings select { color-scheme: dark; font: inherit; min-width: 0; width: 100%; }
 .midi-io { display: flex; gap: 3px; }
 .midi-io-box {
   width: 16px; height: 16px;
@@ -121,21 +133,6 @@ hr { border: none; border-top: 1px solid #333; margin: 8px 16px; }
 .cc-cell:hover { background: #404040; }
 .cc-cell.active { background: #e6802e; color: #000; }
 
-.popup-overlay {
-  position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 99;
-}
-.popup {
-  position: absolute; z-index: 100;
-  background: #252528; border: 1px solid #444; border-radius: 4px;
-  max-height: 240px; overflow-y: auto; min-width: 60px;
-  box-shadow: 0 4px 12px rgba(0,0,0,0.5);
-}
-.popup-item {
-  padding: 4px 10px; font-size: 10px; color: #999;
-  cursor: pointer; white-space: nowrap;
-}
-.popup-item:hover { background: #383838; }
-.popup-item.active { background: #4db866; color: #000; }
 </style>
 </head>
 <body>
@@ -147,12 +144,21 @@ hr { border: none; border-top: 1px solid #333; margin: 8px 16px; }
       <div id="midi-in" class="midi-io-box">I</div>
       <div id="midi-out" class="midi-io-box">O</div>
     </div>
-    <span id="midi-port-cell" class="extra-cell" style="color:#999;cursor:pointer">
-      <span id="midi-port-label">(...)</span>
-    </span>
+    <button id="settings-button" type="button" aria-expanded="false" aria-controls="settings">Settings</button>
   </div>
 </header>
 <hr>
+<div id="settings" hidden>
+  <label for="midi-port">MIDI output</label>
+  <select id="midi-port">
+    <option value="-1">No output</option>
+  </select>
+  <label for="sysex-mode">SysEx updates</label>
+  <select id="sysex-mode">
+    <option value="0">Efficient</option>
+    <option value="1" selected>Fixed size</option>
+  </select>
+</div>
 <div class="col-headers">
   <div class="col-hdr">#</div>
   <div class="col-hdr">Ch</div>
@@ -163,7 +169,6 @@ hr { border: none; border-top: 1px solid #333; margin: 8px 16px; }
 </div>
 <div id="gates"></div>
 <div id="panel"></div>
-<div id="popup-root"></div>
 </div>
 
 <script>
@@ -175,38 +180,10 @@ function nName(n) { return n < 0 ? 'Any' : NT[n%12] + (Math.floor(n/12)-2); }
 function nLabel(n) { return n < 0 ? 'Any' : nName(n) + ' (' + n + ')'; }
 function chLbl(c) { return c < 0 ? 'Any' : '' + (c+1); }
 
-// --- Popup (for MIDI port only) ---
-
-function openPopup(anchor, items, active, onSelect) {
-  closePopup();
-  const r = anchor.getBoundingClientRect();
-  const ov = document.createElement('div');
-  ov.className = 'popup-overlay';
-  ov.onclick = closePopup;
-  const p = document.createElement('div');
-  p.className = 'popup';
-  p.style.left = r.left + 'px';
-  p.style.top = r.bottom + 2 + 'px';
-  let ae = null;
-  items.forEach(it => {
-    const el = document.createElement('div');
-    el.className = 'popup-item' + (it.value === active ? ' active' : '');
-    if (it.value === active) ae = el;
-    el.textContent = it.label;
-    el.onclick = e => { e.stopPropagation(); closePopup(); onSelect(it.value); };
-    p.appendChild(el);
-  });
-  const root = document.getElementById('popup-root');
-  root.appendChild(ov);
-  root.appendChild(p);
-  if (ae) setTimeout(() => ae.scrollIntoView({block:'center'}), 0);
-}
-function closePopup() { document.getElementById('popup-root').innerHTML = ''; }
-
 // --- State ---
 
 let midiPorts = [];
-let selectedMidiPort = null;
+let selectedMidiPort = -1;
 let editing = null;
 
 const tram8 = {
@@ -222,8 +199,19 @@ const tram8 = {
 
   setMidiPort(index) {
     selectedMidiPort = index;
-    document.getElementById('midi-port-label').textContent =
-      index === null ? '(...)' : index < 0 ? '(none)' : (midiPorts[index] ?? '(unavailable)');
+    const select = document.getElementById('midi-port');
+    select.innerHTML = '';
+    const addOption = (value, label, disabled = false) => {
+      const option = document.createElement('option');
+      option.value = String(value);
+      option.textContent = label;
+      option.disabled = disabled;
+      select.appendChild(option);
+    };
+    addOption(-1, 'No output');
+    midiPorts.forEach((name, i) => addOption(i, name));
+    if (index >= midiPorts.length) addOption(index, 'Output unavailable', true);
+    select.value = String(index);
   },
 
   applyGateState(gate, state) {
@@ -249,6 +237,9 @@ const tram8 = {
     }
 
     if (event.type === 'state') {
+      if (typeof event.fixedSysEx === 'boolean') {
+        document.getElementById('sysex-mode').value = event.fixedSysEx ? '1' : '0';
+      }
       if (Array.isArray(event.gates)) {
         event.gates.forEach(g => {
           if (!g) return;
@@ -480,12 +471,20 @@ const tram8 = {
   },
 
   init() {
-    document.getElementById('midi-port-cell').onclick = e => {
-      const items = [{label:'(none)', value:-1}];
-      midiPorts.forEach((n,i) => items.push({label:n, value:i}));
-      openPopup(e.currentTarget, items, selectedMidiPort, idx => {
-        this.post({type:'setMidiPort', index:idx});
-      });
+    const settings = document.getElementById('settings');
+    document.getElementById('settings-button').onclick = e => {
+      settings.hidden = !settings.hidden;
+      e.currentTarget.setAttribute('aria-expanded', String(!settings.hidden));
+      this.requestResize();
+    };
+    document.getElementById('sysex-mode').onchange = e => {
+      this.post({type:'setFixedSysEx', fixed:Number(e.currentTarget.value)});
+    };
+    document.getElementById('midi-port').onchange = e => {
+      const index = Number(e.currentTarget.value);
+      if (Number.isInteger(index) && index >= -1 && index < midiPorts.length) {
+        this.post({type:'setMidiPort', index});
+      }
     };
     this.renderGates();
     this.post({type:'ready'});

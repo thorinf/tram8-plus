@@ -1568,13 +1568,17 @@ static void test_state_format_versioned_roundtrip() {
     words[off + 4] = 20 + i;
   }
 
-  TestStream stream;
-  assert(writeStateWords(&stream, words));
-  stream.rewind();
+  for (bool fixed : {false, true}) {
+    TestStream stream;
+    assert(writeStateWords(&stream, words, fixed));
+    stream.rewind();
 
-  std::array<int32_t, MidiEngine::kStateWordCount> decoded{};
-  assert(readStateWords(&stream, decoded));
-  assert(std::ranges::equal(words, decoded));
+    std::array<int32_t, MidiEngine::kStateWordCount> decoded{};
+    bool decodedFixed = !fixed;
+    assert(readStateWords(&stream, decoded, &decodedFixed));
+    assert(std::ranges::equal(words, decoded));
+    assert(decodedFixed == fixed);
+  }
 
   printf("state_format_versioned_roundtrip passed\n");
 }

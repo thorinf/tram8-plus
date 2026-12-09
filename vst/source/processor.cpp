@@ -85,7 +85,13 @@ tresult PLUGIN_API Processor::process(ProcessData& data) {
         continue;
 
       ParamID id = queue->getParameterId();
-      if (id >= kGateChannelBase && id < kGateChannelBase + kNumGates) {
+      if (id == kFixedSysEx) {
+        const bool fixed = value >= 0.5;
+        if (fixed != fixedSysEx_) {
+          fixedSysEx_ = fixed;
+          fullStateSynced_ = false;
+        }
+      } else if (id >= kGateChannelBase && id < kGateChannelBase + kNumGates) {
         int gate = id - kGateChannelBase;
         int step = (int)(value * 16 + 0.5);
         engine_.setGateChannel(gate, (step == 0) ? -1 : (int8_t)(step - 1));
@@ -210,17 +216,20 @@ tresult PLUGIN_API Processor::getState(IBStream* state) {
     return kResultFalse;
   int32_t buf[MidiEngine::kStateWordCount];
   engine_.serialize(buf);
-  return writeStateWords(state, buf) ? kResultOk : kResultFalse;
+  return writeStateWords(state, buf, fixedSysEx_) ? kResultOk : kResultFalse;
 }
 
 tresult PLUGIN_API Processor::setState(IBStream* state) {
   if (!state)
     return kResultFalse;
   int32_t buf[MidiEngine::kStateWordCount];
-  if (!readStateWords(state, buf))
+  bool fixedSysEx;
+  if (!readStateWords(state, buf, &fixedSysEx))
     return kResultFalse;
 
   engine_.deserialize(buf);
+  fixedSysEx_ = fixedSysEx;
+  fullStateSynced_ = false;
   return kResultOk;
 }
 
@@ -233,26 +242,27 @@ void Processor::sendState() {
   uint8_t buf[TRAM8_LEN_FULL];
   uint8_t len = 0;
   bool sentFullState = false;
-  const int changedGate = engine_.changedGateIndex();
-  const int changedDac = engine_.changedDacIndex();
-  const bool gateChanged = changedGate >= 0;
-  const bool singleDacChanged = changedDac >= 0;
-
-  if (fullStateSynced_ && gateChanged && !engine_.dacChanged()) {
-    uint8_t gateState = (engine_.outputGateMask() >> changedGate) & 1;
-    len = tram8_pack_gate_target(buf, (uint8_t)changedGate, gateState);
-  } else if (fullStateSynced_ && !engine_.gateChanged() && singleDacChanged) {
-    uint16_t dac12 = engine_.outputDacValue(changedDac) >> 2;
-    if (engine_.dacNeedsFull(changedDac)) {
-      len = tram8_pack_dac_full_target(buf, (uint8_t)changedDac, dac12);
-    } else {
-      len = tram8_pack_dac_coarse_target(buf, (uint8_t)changedDac, dac12);
+  if (!fixedSysEx_ && fullStateSynced_) {
+    const int changedGate = engine_.changedGateIndex();
+    const int changedDac = engine_.changedDacIndex();
+    if (changedGate >= 0 && !engine_.dacChanged()) {
+      uint8_t gateState = (engine_.outputGateMask() >> changedGate) & 1;
+      len = tram8_pack_gate_target(buf, (uint8_t)changedGate, gateState);
+    } else if (!engine_.gateChanged() && changedDac >= 0) {
+      uint16_t dac12 = engine_.outputDacValue(changedDac) >> 2;
+      if (engine_.dacNeedsFull(changedDac)) {
+        len = tram8_pack_dac_full_target(buf, (uint8_t)changedDac, dac12);
+      } else {
+        len = tram8_pack_dac_coarse_target(buf, (uint8_t)changedDac, dac12);
+      }
     }
   }
 
   if (len == 0) {
     tram8_form_t form = TRAM8_FORM_GATES;
-    if (!fullStateSynced_) {
+    if (fixedSysEx_) {
+      form = TRAM8_FORM_FULL;
+    } else if (!fullStateSynced_) {
       form = engine_.hasPitchMode() ? TRAM8_FORM_FULL : TRAM8_FORM_COARSE;
     } else if (engine_.dacChanged() && engine_.hasPitchMode()) {
       form = TRAM8_FORM_FULL;

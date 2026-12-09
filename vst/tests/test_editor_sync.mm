@@ -139,6 +139,7 @@ int main() {
 
     auto* controller = new Controller;
     assert(controller->initialize(nullptr) == kResultOk);
+    assert(controller->getParamNormalized(kFixedSysEx) == 1.0);
     NSView* parent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 300)];
     IPlugView* view = controller->createView(ViewType::kEditor);
     auto* webView = [attach(view, parent) retain];
@@ -196,10 +197,11 @@ int main() {
       words[off + 4] = i == 0 ? 0 : 127;
     }
     MemoryStream state;
-    assert(writeStateWords(&state, words));
+    assert(writeStateWords(&state, words, false));
     assert(state.seek(0, IBStream::kIBSeekSet, nullptr) == kResultOk);
     assert(controller->setComponentState(&state) == kResultOk);
     drainMainQueue();
+    assert(controller->getParamNormalized(kFixedSysEx) == 0.0);
     for (int i = 0; i < kNumGates; i++)
       expectGate(webView, i, words[i * 5], words[i * 5 + 1], words[i * 5 + 2], words[i * 5 + 3], words[i * 5 + 4]);
 

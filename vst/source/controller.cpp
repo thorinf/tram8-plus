@@ -22,6 +22,13 @@ tresult PLUGIN_API Controller::initialize(FUnknown* context) {
 
   const char* noteNamesCh[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
 
+  auto* sysexParam = new StringListParameter(STR16("SysEx Updates"), kFixedSysEx);
+  sysexParam->appendString(STR16("Efficient"));
+  sysexParam->appendString(STR16("Fixed size"));
+  sysexParam->getInfo().defaultNormalizedValue = 1.0;
+  sysexParam->setNormalized(1.0);
+  parameters.addParameter(sysexParam);
+
   for (int i = 0; i < 8; i++) {
     auto* chParam = new StringListParameter(STR16("Channel"), kGateChannelBase + i);
     chParam->appendString(STR16("Any"));
@@ -140,8 +147,11 @@ tresult PLUGIN_API Controller::setComponentState(IBStream* state) {
     return kResultFalse;
 
   int32_t stateWords[MidiEngine::kStateWordCount];
-  if (!readStateWords(state, stateWords))
+  bool fixedSysEx;
+  if (!readStateWords(state, stateWords, &fixedSysEx))
     return kResultFalse;
+
+  setParamNormalized(kFixedSysEx, fixedSysEx ? 1.0 : 0.0);
 
   for (int i = 0; i < 8; i++) {
     int off = i * MidiEngine::kStateWordsPerGate;
