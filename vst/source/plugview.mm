@@ -168,6 +168,18 @@ static void EvaluateNativeEvent(WKWebView* webView, NSDictionary* event) {
     return;
   }
 
+  if ([type isEqualToString:@"setFixedSysEx"]) {
+    int fixed;
+    if (!ReadInteger(body, @"fixed", 0, 1, fixed))
+      return;
+    const ParamID pid = tram8::kFixedSysEx;
+    _controller->beginEdit(pid);
+    _controller->performEdit(pid, fixed);
+    _controller->setParamNormalized(pid, fixed);
+    _controller->endEdit(pid);
+    return;
+  }
+
   if ([type isEqualToString:@"resize"]) {
     int height;
     if (!ReadInteger(body, @"height", 1, std::numeric_limits<int>::max(), height))
@@ -228,7 +240,11 @@ static void EvaluateNativeEvent(WKWebView* webView, NSDictionary* event) {
       @"ccNum" : @(ccN)
     }];
   }
-  EvaluateNativeEvent(_webView, @{@"type" : @"state", @"gates" : gates});
+  EvaluateNativeEvent(_webView, @{
+    @"type" : @"state",
+    @"gates" : gates,
+    @"fixedSysEx" : @(_controller->getParamNormalized(tram8::kFixedSysEx) >= 0.5)
+  });
 }
 
 - (void)requestState {

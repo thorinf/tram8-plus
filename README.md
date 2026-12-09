@@ -24,6 +24,8 @@ Optional companion plugin that receives MIDI in the DAW and sends packed SysEx t
   <img src="assets/vst-ui.png" alt="tram8+ VST UI" width="560">
 </p>
 
+Open **Settings** to choose a **MIDI output** and a **SysEx update** mode. **Fixed size** is the default for consistent update timing. Choose **Efficient** to send shorter messages when possible. Use firmware v1.1.0 or later.
+
 ### Install
 
 Download `tram8-bridge-macos.zip` from the [latest release](../../releases/latest), unzip, and copy `tram8-bridge.vst3` to `~/Library/Audio/Plug-Ins/VST3/`. Then remove the quarantine flag:

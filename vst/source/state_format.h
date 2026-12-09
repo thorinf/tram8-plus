@@ -8,7 +8,7 @@
 namespace tram8 {
 
 static constexpr int32_t kStateMagic = 0x54523853; // "TR8S"
-static constexpr int32_t kStateVersion = 1;
+static constexpr int32_t kStateVersion = 2;
 static constexpr int kLegacyStateWordsPerGate = 3;
 
 inline bool streamReadInt32(Steinberg::IBStream* stream, int32_t& value) {
@@ -64,7 +64,11 @@ inline bool readLegacyStateWords(Steinberg::IBStream* stream,
   return true;
 }
 
-inline bool readStateWords(Steinberg::IBStream* stream, std::span<int32_t, MidiEngine::kStateWordCount> out) {
+inline bool readStateWords(Steinberg::IBStream* stream,
+                           std::span<int32_t, MidiEngine::kStateWordCount> out,
+                           bool* fixedSysEx = nullptr) {
+  if (fixedSysEx)
+    *fixedSysEx = true;
   Steinberg::int64 remaining = 0;
   bool hasSize = streamRemainingBytes(stream, remaining);
 
@@ -79,14 +83,22 @@ inline bool readStateWords(Steinberg::IBStream* stream, std::span<int32_t, MidiE
   constexpr Steinberg::int64 kLegacy3Bytes = (kNumGates * kLegacyStateWordsPerGate) * (Steinberg::int64)sizeof(int32_t);
 
   if (first == kStateMagic) {
-    if (hasSize && remaining != kVersionedBytes)
-      return false;
     int32_t version = 0;
-    if (!streamReadInt32(stream, version) || version != kStateVersion)
+    if (!streamReadInt32(stream, version) || (version != 1 && version != kStateVersion))
+      return false;
+    constexpr Steinberg::int64 kModeBytes = sizeof(int32_t);
+    if (hasSize && remaining != kVersionedBytes + (version == kStateVersion ? kModeBytes : 0))
       return false;
     for (auto& word : out) {
       if (!streamReadInt32(stream, word))
         return false;
+    }
+    if (version == kStateVersion) {
+      int32_t fixed;
+      if (!streamReadInt32(stream, fixed) || (fixed != 0 && fixed != 1))
+        return false;
+      if (fixedSysEx)
+        *fixedSysEx = fixed == 1;
     }
     return true;
   }
@@ -102,14 +114,17 @@ inline bool readStateWords(Steinberg::IBStream* stream, std::span<int32_t, MidiE
   return readLegacyStateWords(stream, first, MidiEngine::kStateWordsPerGate, out);
 }
 
-inline bool writeStateWords(Steinberg::IBStream* stream, std::span<const int32_t, MidiEngine::kStateWordCount> words) {
-  if (!streamWriteInt32(stream, kStateMagic) || !streamWriteInt32(stream, kStateVersion))
+inline bool writeStateWords(Steinberg::IBStream* stream,
+                            std::span<const int32_t, MidiEngine::kStateWordCount> words,
+                            bool fixedSysEx = true) {
+  // The default needs no extra word, so older bridges can still read it.
+  if (!streamWriteInt32(stream, kStateMagic) || !streamWriteInt32(stream, fixedSysEx ? 1 : kStateVersion))
     return false;
   for (auto word : words) {
     if (!streamWriteInt32(stream, word))
       return false;
   }
-  return true;
+  return fixedSysEx || streamWriteInt32(stream, 0);
 }
 
 } // namespace tram8

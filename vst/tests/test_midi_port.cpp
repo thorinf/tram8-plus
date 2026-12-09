@@ -70,7 +70,7 @@ int main() {
   assert(sent.empty());
   assert(processor.process(block) == kResultOk);
   assert(sent.size() == 1 && sent[0].destination == 11);
-  assert(sent[0].bytes.size() == TRAM8_LEN_COARSE);
+  assert(sent[0].bytes.size() == TRAM8_LEN_FULL);
   sent.clear();
   processor.process(block);
   assert(sent.empty());
@@ -127,6 +127,48 @@ int main() {
   assert(sent[0].bytes.size() == 19 && sent[0].bytes[2] == TRAM8_CMD_STATE_FULL);
   assert(tram8_parse(sent[0].bytes.data(), sent[0].bytes.size(), &gates, dac, &form) == 0);
   assert(form == TRAM8_FORM_FULL && gates == 1 && dac[0] == 0x333);
+
+  changes.clearQueue();
+  changes.addParameterData(tram8::kFixedSysEx, index)->addPoint(0, 0.0, index);
+  block.inputEvents = nullptr;
+  assert(processor.process(block) == kResultOk);
+  changes.clearQueue();
+  changes.addParameterData(tram8::kFixedSysEx, index)->addPoint(0, 1.0, index);
+  sent.clear();
+  assert(processor.process(block) == kResultOk);
+  assert(sent.size() == 1 && sent[0].bytes.size() == TRAM8_LEN_FULL);
+
+  changes.clearQueue();
+  events.clear();
+  note.type = Event::kNoteOffEvent;
+  note.noteOff.channel = 0;
+  note.noteOff.pitch = 12;
+  events.addEvent(note);
+  block.inputEvents = &events;
+  sent.clear();
+  assert(processor.process(block) == kResultOk);
+  assert(sent.size() == 1 && sent[0].bytes.size() == TRAM8_LEN_FULL);
+  assert(tram8_parse(sent[0].bytes.data(), sent[0].bytes.size(), &gates, dac, &form) == 0);
+  assert(form == TRAM8_FORM_FULL && gates == 0 && dac[0] == 0x333);
+
+  block.inputEvents = nullptr;
+  sent.clear();
+  assert(processor.process(block) == kResultOk);
+  assert(sent.empty());
+
+  changes.addParameterData(tram8::kFixedSysEx, index)->addPoint(0, 0.0, index);
+  assert(processor.process(block) == kResultOk);
+  changes.clearQueue();
+  events.clear();
+  note.type = Event::kNoteOnEvent;
+  note.noteOn.channel = 0;
+  note.noteOn.pitch = 12;
+  note.noteOn.velocity = 1.f;
+  events.addEvent(note);
+  block.inputEvents = &events;
+  sent.clear();
+  assert(processor.process(block) == kResultOk);
+  assert(sent.size() == 1 && sent[0].bytes.size() == TRAM8_LEN_GATE_TARGET);
 
   processor.setActive(false);
   processor.terminate();
