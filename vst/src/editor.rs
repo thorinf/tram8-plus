@@ -1,6 +1,6 @@
 #![allow(deprecated, non_snake_case, unexpected_cfgs)]
 
-use crate::engine::{self, Gate, GATES};
+use crate::engine::{self, Gate, SysExMode, GATES};
 use crate::midi;
 use crate::plugin::EditorState;
 use cocoa::base::{id, nil};
@@ -30,10 +30,11 @@ type Resize = dyn Fn(i32, &mut Window, &mut Context<Editor>);
 struct Editor {
     state: Arc<EditorState>,
     editing: Option<(usize, usize)>,
-    ports_open: bool,
+    settings_open: bool,
     ports: Vec<(u32, String)>,
     gates: [Gate; GATES],
     endpoint: u32,
+    sysex_mode: SysExMode,
     indicators: [Option<Instant>; 2],
     focus: FocusHandle,
     resize: Rc<Resize>,
@@ -57,13 +58,15 @@ impl Editor {
         window.focus(&focus);
         let gates = *state.gates.lock().unwrap();
         let endpoint = state.endpoint.load(Relaxed);
+        let sysex_mode = state.sysex_mode();
         Self {
             state,
             editing: None,
-            ports_open: false,
+            settings_open: false,
             ports: midi::destinations(),
             gates,
             endpoint,
+            sysex_mode,
             indicators: [None; 2],
             focus,
             resize: Rc::new(resize),
@@ -73,11 +76,14 @@ impl Editor {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let gates = *self.state.gates.lock().unwrap();
         let endpoint = self.state.endpoint.load(Relaxed);
+        let sysex_mode = self.state.sysex_mode();
         let activity = self.state.activity.swap(0, Relaxed);
         let now = Instant::now();
-        let mut dirty = self.gates != gates || self.endpoint != endpoint;
+        let mut dirty =
+            self.gates != gates || self.endpoint != endpoint || self.sysex_mode != sysex_mode;
         self.gates = gates;
         self.endpoint = endpoint;
+        self.sysex_mode = sysex_mode;
         for (i, lamp) in self.indicators.iter_mut().enumerate() {
             if activity & (1 << i) != 0 {
                 dirty |= lamp.is_none();
@@ -93,8 +99,8 @@ impl Editor {
     }
 
     fn redraw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let height = if self.ports_open {
-            HEIGHT + (self.ports.len() as i32 + 1).min(9) * 24 + 34
+        let height = if self.settings_open {
+            HEIGHT + (self.ports.len() as i32 + 1).min(9) * 24 + 60
         } else {
             match self.editing.map(|(_, field)| field) {
                 Some(1) => HEIGHT + 278,
@@ -114,7 +120,7 @@ impl Editor {
         } else {
             current
         };
-        self.ports_open = false;
+        self.settings_open = false;
         self.redraw(window, cx);
     }
 
@@ -256,19 +262,11 @@ fn tile(label: impl Into<SharedString>, background: u32, foreground: u32) -> Div
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let port = if self.endpoint == 0 {
-            "(none)"
-        } else {
-            self.ports
-                .iter()
-                .find(|(id, _)| *id == self.endpoint)
-                .map_or("(unavailable)", |(_, name)| name)
-        };
         div()
             .id("editor")
             .track_focus(&self.focus)
             .size_full()
-            .when(self.ports_open, |d| d.overflow_y_scroll())
+            .when(self.settings_open, |d| d.overflow_y_scroll())
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Menlo")
@@ -276,8 +274,9 @@ impl Render for Editor {
             .px(px(16.))
             .py(px(12.))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && (this.ports_open || this.editing.is_some()) {
-                    this.ports_open = false;
+                if event.keystroke.key == "escape" && (this.settings_open || this.editing.is_some())
+                {
+                    this.settings_open = false;
                     this.editing = None;
                     this.redraw(window, cx);
                     cx.stop_propagation();
@@ -314,16 +313,20 @@ impl Render for Editor {
                             }))
                             .child(
                                 div()
-                                    .id("midi-port")
+                                    .id("settings")
                                     .cursor_pointer()
                                     .ml(px(6.))
-                                    .max_w(px(265.))
-                                    .truncate()
-                                    .child(format!("{port}  ▾"))
+                                    .px(px(4.))
+                                    .rounded(px(3.))
+                                    .when(self.settings_open, |d| d.bg(rgb(CELL)))
+                                    .hover(|s| s.bg(rgb(CELL)))
+                                    .child("Settings")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.ports_open = !this.ports_open;
+                                        this.settings_open = !this.settings_open;
                                         this.editing = None;
-                                        this.ports = midi::destinations();
+                                        if this.settings_open {
+                                            this.ports = midi::destinations();
+                                        }
                                         this.redraw(window, cx);
                                     })),
                             ),
@@ -355,13 +358,43 @@ impl Render for Editor {
             .when_some(self.editing, |d, (gate, field)| {
                 d.child(self.picker(gate, field, cx))
             })
-            .when(self.ports_open, |d| {
+            .when(self.settings_open, |d| {
                 d.child(
                     div()
                         .pt(px(10.))
                         .flex()
                         .flex_col()
                         .gap(px(2.))
+                        .child(
+                            div()
+                                .mb(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(div().text_color(rgb(MUTED)).child("SysEx updates"))
+                                .children(SysExMode::CHOICES.into_iter().enumerate().map(
+                                    |(index, mode)| {
+                                        let active = mode == self.sysex_mode;
+                                        tile(
+                                            mode.label(),
+                                            if active { ORANGE } else { CELL },
+                                            if active { BG } else { TEXT },
+                                        )
+                                        .id(("sysex-mode", index))
+                                        .h(px(22.))
+                                        .w(px(76.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x454545)))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.state.edit_sysex_mode(mode);
+                                                this.sysex_mode = mode;
+                                                cx.notify();
+                                            }),
+                                        )
+                                    },
+                                )),
+                        )
                         .child(div().text_color(rgb(MUTED)).child("MIDI Output"))
                         .children(
                             std::iter::once((0, "(none)"))
@@ -381,7 +414,7 @@ impl Render for Editor {
                                         move |this, _, window, cx| {
                                             this.state.select(endpoint);
                                             this.endpoint = endpoint;
-                                            this.ports_open = false;
+                                            this.settings_open = false;
                                             this.redraw(window, cx);
                                         },
                                     ))
@@ -715,6 +748,7 @@ pub fn smoke() {
         assert_eq!(view.getSize(&mut size), kResultOk);
         assert_eq!(size.bottom, HEIGHT);
         for _ in 0..2 {
+            state.edit_sysex_mode(SysExMode::FixedSize);
             state.gates.lock().unwrap()[0].0[0] = -1;
             assert_eq!(view.attached(parent.cast(), c"NSView".as_ptr()), kResultOk);
             let views: id = msg_send![parent, subviews];
@@ -743,6 +777,16 @@ pub fn smoke() {
             click(window, child, 185., 78.);
             run_events();
             assert_eq!(host.height.get(), HEIGHT + 278);
+            click(window, child, 518., 24.);
+            run_events();
+            assert!(host.height.get() < HEIGHT + 278);
+            click(window, child, 136., 322.);
+            assert_eq!(state.sysex_mode(), SysExMode::Efficient);
+            click(window, child, 216., 322.);
+            assert_eq!(state.sysex_mode(), SysExMode::FixedSize);
+            click(window, child, 518., 24.);
+            run_events();
+            assert_eq!(host.height.get(), HEIGHT);
             assert_eq!(view.removed(), kResultOk);
             assert_eq!(view.onSize(&mut rect(HEIGHT)), kResultOk);
             let views: id = msg_send![parent, subviews];

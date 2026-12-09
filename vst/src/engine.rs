@@ -1,6 +1,10 @@
 pub const GATES: usize = 8;
 pub const FRAME_BYTES: usize = 19;
-pub const STATE_BYTES: usize = 168;
+pub const STATE_MAGIC: i32 = 0x54523853;
+const LEGACY_STATE_BYTES: usize = GATES * 20;
+const V1_STATE_BYTES: usize = 8 + LEGACY_STATE_BYTES;
+pub const STATE_BYTES: usize = V1_STATE_BYTES + 4;
+pub const SYSEX_MODE_PARAM: u32 = 99;
 pub const PARAM_BASES: [u32; 5] = [100, 200, 300, 400, 500];
 pub const CC_BASE: u32 = 600;
 pub const CC_COUNT: u32 = 16 * 128;
@@ -9,7 +13,36 @@ pub const MODES: [&str; 4] = ["Velocity", "Pitch", "CC", "Off"];
 pub const NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
-const STATE_HEADER: [i32; 2] = [0x54523853, 1];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SysExMode {
+    Efficient,
+    #[default]
+    FixedSize,
+}
+
+impl SysExMode {
+    pub const CHOICES: [Self; 2] = [Self::Efficient, Self::FixedSize];
+
+    pub fn from_normalized(value: f64) -> Self {
+        if value >= 0.5 {
+            Self::FixedSize
+        } else {
+            Self::Efficient
+        }
+    }
+
+    pub fn normalized(self) -> f64 {
+        f64::from(self == Self::FixedSize)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Efficient => "Efficient",
+            Self::FixedSize => "Fixed size",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gate(pub [i32; 5]);
@@ -52,33 +85,49 @@ pub fn denormalize(field: usize, value: f64) -> i32 {
         - i32::from(matches!(field, 0 | 1 | 3))
 }
 
-pub fn encode(gates: [Gate; GATES]) -> [u8; STATE_BYTES] {
+pub fn versioned_state_len(version: i32) -> Option<usize> {
+    match version {
+        1 => Some(V1_STATE_BYTES),
+        2 => Some(STATE_BYTES),
+        _ => None,
+    }
+}
+
+pub fn encode(gates: [Gate; GATES], mode: SysExMode) -> ([u8; STATE_BYTES], usize) {
+    // Fixed size fits the original format, which older bridges can still read.
+    let (version, len) = match mode {
+        SysExMode::FixedSize => (1, V1_STATE_BYTES),
+        SysExMode::Efficient => (2, STATE_BYTES),
+    };
     let mut bytes = [0; STATE_BYTES];
     for (out, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(
-        STATE_HEADER
+        [STATE_MAGIC, version]
             .into_iter()
             .chain(gates.into_iter().flat_map(|g| g.0)),
     ) {
         *out = word.to_le_bytes();
     }
-    bytes
+    (bytes, len)
 }
 
-pub fn decode(bytes: &[u8]) -> Option<[Gate; GATES]> {
-    let (bytes, stride) = match bytes.len() {
-        STATE_BYTES
-            if bytes[..8]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(STATE_HEADER)
-                .all(|(&bytes, word)| bytes == word.to_le_bytes()) =>
-        {
-            (&bytes[8..], 20)
+pub fn decode(bytes: &[u8]) -> Option<([Gate; GATES], SysExMode)> {
+    let (bytes, stride, mode) = if bytes.starts_with(&STATE_MAGIC.to_le_bytes()) {
+        let version = i32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+        if versioned_state_len(version)? != bytes.len() {
+            return None;
         }
-        160 => (bytes, 20),
-        96 => (bytes, 12),
-        _ => return None,
+        let mode = match &bytes[V1_STATE_BYTES..] {
+            [] | [1, 0, 0, 0] => SysExMode::FixedSize,
+            [0, 0, 0, 0] => SysExMode::Efficient,
+            _ => return None,
+        };
+        (&bytes[8..V1_STATE_BYTES], 20, mode)
+    } else {
+        match bytes.len() {
+            LEGACY_STATE_BYTES => (bytes, 20, SysExMode::FixedSize),
+            96 => (bytes, 12, SysExMode::FixedSize),
+            _ => return None,
+        }
     };
     let mut gates = defaults();
     for (gate, words) in gates.iter_mut().zip(bytes.chunks_exact(stride)) {
@@ -93,7 +142,7 @@ pub fn decode(bytes: &[u8]) -> Option<[Gate; GATES]> {
             };
         }
     }
-    Some(gates)
+    Some((gates, mode))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -141,6 +190,7 @@ pub struct Output {
 
 pub struct Engine {
     pub gates: [Gate; GATES],
+    pub sysex_mode: SysExMode,
     held: [Held; GATES],
     pitch_held: [Held; GATES],
     current: Output,
@@ -156,6 +206,7 @@ impl Default for Engine {
     fn default() -> Self {
         Self {
             gates: defaults(),
+            sysex_mode: SysExMode::default(),
             held: Default::default(),
             pitch_held: Default::default(),
             current: Output::default(),
@@ -188,6 +239,7 @@ impl Engine {
     pub fn reset_runtime(&mut self) {
         *self = Self {
             gates: self.gates,
+            sysex_mode: self.sysex_mode,
             ..Self::default()
         };
     }
@@ -210,7 +262,13 @@ impl Engine {
         if !value.is_finite() {
             return;
         }
-        if let Some((gate, field)) = field(id) {
+        if id == SYSEX_MODE_PARAM {
+            let mode = SysExMode::from_normalized(value);
+            if self.sysex_mode != mode {
+                self.sysex_mode = mode;
+                self.resync();
+            }
+        } else if let Some((gate, field)) = field(id) {
             let value = denormalize(field, value);
             if self.gates[gate].0[field] == value {
                 return;
@@ -324,9 +382,13 @@ impl Engine {
                 *dac = self.pulse.dac[gate];
             }
         }
-        let mut dac_changed = self.sent.is_none();
+        if self.sent == Some(out) {
+            return None;
+        }
+        let mut dac_changed = true;
         buf[..3].copy_from_slice(&[0xf0, 0x7d, 0x10]);
-        if let Some(prev) = self.sent {
+        let fixed = self.sysex_mode == SysExMode::FixedSize;
+        if let Some(prev) = self.sent.filter(|_| !fixed) {
             let gates = out.mask ^ prev.mask;
             let mut dacs = out
                 .dac
@@ -337,7 +399,6 @@ impl Engine {
             let first = dacs.next();
             dac_changed = first.is_some();
             match (gates, first) {
-                (0, None) => return None,
                 (g, None) if g.is_power_of_two() => {
                     buf[2] =
                         (if out.mask & g != 0 { 0x20 } else { 0x30 }) | g.trailing_zeros() as u8;
@@ -357,7 +418,7 @@ impl Engine {
             }
         }
         buf[3] = out.mask & 127;
-        if dac_changed && self.gates.iter().any(|g| g.0[2] == 1) {
+        if fixed || (dac_changed && self.gates.iter().any(|g| g.0[2] == 1)) {
             buf[2] = 0x11;
             for (&dac, byte) in out.dac.iter().zip(&mut buf[4..12]) {
                 *byte = (dac >> 5) as u8;
@@ -403,6 +464,7 @@ mod tests {
     #[test]
     fn overlapping_velocity_and_short_pulses() {
         let mut e = Engine::default();
+        e.param(SYSEX_MODE_PARAM, 0.0, 0);
         e.param(200, 0.0, 0);
         e.note(0, 60, 1.0);
         e.note(0, 72, 0.5);
@@ -427,6 +489,7 @@ mod tests {
     #[test]
     fn pitch_and_cc_frames_preserve_routing_and_precision() {
         let mut e = Engine::default();
+        e.param(SYSEX_MODE_PARAM, 0.0, 0);
         e.param(300, 1.0 / 3.0, 0);
         e.param(301, 2.0 / 3.0, 0);
         e.param(401, 3.0 / 16.0, 0);
@@ -443,11 +506,12 @@ mod tests {
 
     #[test]
     fn full_frame_matches_firmware_wire_format() {
-        let mut e = Engine::default();
-        e.gates[0].0[2] = 1;
-        e.current = Output {
-            mask: 0xa5,
-            dac: [0, 0xfff, 0x123, 0x456, 0x789, 0xabc, 1, 0x800],
+        let mut e = Engine {
+            current: Output {
+                mask: 0xa5,
+                dac: [0, 0xfff, 0x123, 0x456, 0x789, 0xabc, 1, 0x800],
+            },
+            ..Engine::default()
         };
         assert_eq!(
             send(&mut e),
@@ -459,13 +523,40 @@ mod tests {
     }
 
     #[test]
+    fn fixed_size_sends_full_frames_for_gate_and_dac_changes() {
+        let mut e = Engine::default();
+        e.param(300, 2.0 / 3.0, 0);
+        assert_eq!(send(&mut e).len(), FRAME_BYTES);
+        assert!(e.frame(&mut [0; FRAME_BYTES]).is_none());
+        e.note(0, 60, 1.0);
+        let gate = send(&mut e);
+        assert_eq!(gate.len(), FRAME_BYTES);
+        assert_eq!(gate[3..5], [1, 0]);
+        e.param(CC_BASE + 1, 0.5, 0);
+        let dac = send(&mut e);
+        assert_eq!(dac.len(), FRAME_BYTES);
+        assert_eq!(dac[3..5], [1, 64]);
+
+        e.param(SYSEX_MODE_PARAM, 0.0, 0);
+        assert_eq!(send(&mut e).len(), 14);
+        e.begin_block();
+        e.note(0, 60, 0.0);
+        assert_eq!(send(&mut e), [0xf0, 0x7d, 0x30, 0xf7]);
+        e.reset_runtime();
+        assert_eq!(e.sysex_mode, SysExMode::Efficient);
+        e.param(SYSEX_MODE_PARAM, 1.0, 0);
+        assert_eq!(send(&mut e).len(), FRAME_BYTES);
+    }
+
+    #[test]
     fn previous_sessions_decode_without_changing_the_format() {
         let mut gates = defaults();
         gates[0] = Gate([15, -1, 2, 3, 66]);
-        let mut versioned = encode(gates);
+        let (versioned, len) = encode(gates, SysExMode::FixedSize);
+        let versioned = &versioned[..len];
         assert_eq!(&versioned[..8], b"S8RT\x01\x00\x00\x00");
-        assert_eq!(decode(&versioned), Some(gates));
-        assert_eq!(decode(&versioned[8..]), Some(gates));
+        assert_eq!(decode(versioned), Some((gates, SysExMode::FixedSize)));
+        assert_eq!(decode(&versioned[8..]), Some((gates, SysExMode::FixedSize)));
         let legacy = versioned[8..]
             .as_chunks::<20>()
             .0
@@ -474,9 +565,22 @@ mod tests {
             .copied()
             .collect::<Vec<_>>();
         gates[0].0[3..].copy_from_slice(&[-1, 1]);
-        assert_eq!(decode(&legacy), Some(gates));
-        assert!(decode(&versioned[..167]).is_none());
-        versioned[4] = 2;
-        assert!(decode(&versioned).is_none());
+        assert_eq!(decode(&legacy), Some((gates, SysExMode::FixedSize)));
+        assert!(decode(&versioned[..len - 1]).is_none());
+    }
+
+    #[test]
+    fn efficient_state_matches_v2_and_rejects_invalid_mode_words() {
+        let gates = defaults();
+        let (mut bytes, len) = encode(gates, SysExMode::Efficient);
+        assert_eq!(len, STATE_BYTES);
+        assert_eq!(&bytes[..8], b"S8RT\x02\x00\x00\x00");
+        assert_eq!(&bytes[V1_STATE_BYTES..], &[0; 4]);
+        assert_eq!(decode(&bytes), Some((gates, SysExMode::Efficient)));
+        assert!(decode(&bytes[..V1_STATE_BYTES]).is_none());
+        bytes[V1_STATE_BYTES] = 1;
+        assert_eq!(decode(&bytes), Some((gates, SysExMode::FixedSize)));
+        bytes[V1_STATE_BYTES] = 2;
+        assert!(decode(&bytes).is_none());
     }
 }

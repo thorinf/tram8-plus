@@ -4,7 +4,7 @@ use crate::engine::*;
 use crate::midi::{self, MidiOutput};
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use vst3::{uid, Class, ComPtr, ComRef, ComWrapper, Interface, Steinberg::Vst::*, Steinberg::*};
 
@@ -35,7 +35,7 @@ unsafe fn matches(id: FIDString, value: &CStr) -> bool {
     !id.is_null() && CStr::from_ptr(id) == value
 }
 
-unsafe fn read_state(state: *mut IBStream) -> Option<[Gate; GATES]> {
+unsafe fn read_state(state: *mut IBStream) -> Option<([Gate; GATES], SysExMode)> {
     let stream = ComRef::from_raw(state)?;
     let mut size = 0;
     let mut start = 0;
@@ -54,12 +54,16 @@ unsafe fn read_state(state: *mut IBStream) -> Option<[Gate; GATES]> {
         if stream.read(bytes.as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
             return None;
         }
-        let end = if bytes[..4] == 0x54523853_i32.to_le_bytes() {
-            STATE_BYTES
+        let (start, end) = if bytes[..4] == STATE_MAGIC.to_le_bytes() {
+            if stream.read(bytes[4..8].as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
+                return None;
+            }
+            let version = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+            (8, versioned_state_len(version)?)
         } else {
-            160
+            (4, GATES * 20)
         };
-        for word in bytes[4..end].as_chunks_mut::<4>().0 {
+        for word in bytes[start..end].as_chunks_mut::<4>().0 {
             if stream.read(word.as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
                 return None;
             }
@@ -77,11 +81,12 @@ unsafe fn read_state(state: *mut IBStream) -> Option<[Gate; GATES]> {
     decode(&bytes[..len])
 }
 
-unsafe fn write_state(state: *mut IBStream, gates: [Gate; GATES]) -> tresult {
+unsafe fn write_state(state: *mut IBStream, gates: [Gate; GATES], mode: SysExMode) -> tresult {
     let Some(stream) = ComRef::from_raw(state) else {
         return kInvalidArgument;
     };
-    for word in encode(gates).as_chunks_mut::<4>().0 {
+    let (mut bytes, len) = encode(gates, mode);
+    for word in bytes[..len].as_chunks_mut::<4>().0 {
         let mut written = 0;
         if stream.write(word.as_mut_ptr().cast(), 4, &mut written) != kResultOk || written != 4 {
             return kResultFalse;
@@ -320,17 +325,21 @@ impl IComponentTrait for Processor {
         kResultOk
     }
     unsafe fn setState(&self, stream: *mut IBStream) -> tresult {
-        let Some(gates) = read_state(stream) else {
+        let Some((gates, mode)) = read_state(stream) else {
             return kResultFalse;
         };
         let mut processing = self.processing.lock().unwrap();
         processing.engine.gates = gates;
+        processing.engine.sysex_mode = mode;
         processing.engine.reset_runtime();
         kResultOk
     }
     unsafe fn getState(&self, stream: *mut IBStream) -> tresult {
-        let gates = self.processing.lock().unwrap().engine.gates;
-        write_state(stream, gates)
+        let (gates, mode) = {
+            let processing = self.processing.lock().unwrap();
+            (processing.engine.gates, processing.engine.sysex_mode)
+        };
+        write_state(stream, gates, mode)
     }
 }
 
@@ -454,6 +463,7 @@ impl IAudioProcessorTrait for Processor {
 
 pub(crate) struct EditorState {
     pub gates: Mutex<[Gate; GATES]>,
+    fixed_sysex: AtomicBool,
     pub endpoint: AtomicU32,
     pub activity: AtomicU8,
     handler: Mutex<Option<ComPtr<IComponentHandler>>>,
@@ -464,6 +474,7 @@ impl Default for EditorState {
     fn default() -> Self {
         Self {
             gates: Mutex::new(defaults()),
+            fixed_sysex: AtomicBool::new(true),
             endpoint: AtomicU32::new(0),
             activity: AtomicU8::new(0),
             handler: Mutex::default(),
@@ -473,15 +484,38 @@ impl Default for EditorState {
 }
 
 impl EditorState {
+    pub fn sysex_mode(&self) -> SysExMode {
+        if self.fixed_sysex.load(Relaxed) {
+            SysExMode::FixedSize
+        } else {
+            SysExMode::Efficient
+        }
+    }
+
+    fn set_sysex_mode(&self, mode: SysExMode) {
+        self.fixed_sysex
+            .store(mode == SysExMode::FixedSize, Relaxed);
+    }
+
     #[cfg(feature = "editor")]
     pub fn edit(&self, gate: usize, field: usize, value: i32) {
         self.gates.lock().unwrap()[gate].0[field] = value;
+        self.perform_edit(PARAM_BASES[field] + gate as u32, normalize(field, value));
+    }
+
+    #[cfg(feature = "editor")]
+    pub fn edit_sysex_mode(&self, mode: SysExMode) {
+        self.set_sysex_mode(mode);
+        self.perform_edit(SYSEX_MODE_PARAM, mode.normalized());
+    }
+
+    #[cfg(feature = "editor")]
+    fn perform_edit(&self, id: ParamID, value: f64) {
         let handler = self.handler.lock().unwrap().clone();
         if let Some(handler) = handler {
-            let id = PARAM_BASES[field] + gate as u32;
             unsafe {
                 handler.beginEdit(id);
-                handler.performEdit(id, normalize(field, value));
+                handler.performEdit(id, value);
                 handler.endEdit(id);
             }
         }
@@ -571,10 +605,11 @@ fn hidden(id: ParamID) -> bool {
 
 impl IEditControllerTrait for Controller {
     unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
-        let Some(gates) = read_state(state) else {
+        let Some((gates, mode)) = read_state(state) else {
             return kResultFalse;
         };
         *self.0.gates.lock().unwrap() = gates;
+        self.0.set_sysex_mode(mode);
         kResultOk
     }
     unsafe fn setState(&self, _: *mut IBStream) -> tresult {
@@ -584,7 +619,7 @@ impl IEditControllerTrait for Controller {
         kNotImplemented
     }
     unsafe fn getParameterCount(&self) -> i32 {
-        (GATES * 5) as i32 + CC_COUNT as i32
+        (GATES * 5) as i32 + CC_COUNT as i32 + 1
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
         let Some(info) = info.as_mut() else {
@@ -605,8 +640,16 @@ impl IEditControllerTrait for Controller {
             info.defaultNormalizedValue = normalize(field, defaults()[gate].0[field]);
             info.flags = ParameterInfo_::ParameterFlags_::kIsList
                 | ParameterInfo_::ParameterFlags_::kCanAutomate;
+        } else if index == GATES * 5 {
+            info.id = SYSEX_MODE_PARAM;
+            wstring("SysEx Updates", &mut info.title);
+            wstring("SysEx Updates", &mut info.shortTitle);
+            info.stepCount = 1;
+            info.defaultNormalizedValue = SysExMode::default().normalized();
+            info.flags = ParameterInfo_::ParameterFlags_::kIsList
+                | ParameterInfo_::ParameterFlags_::kCanAutomate;
         } else {
-            let offset = index - GATES * 5;
+            let offset = index - GATES * 5 - 1;
             info.id = CC_BASE + offset as u32;
             wstring(
                 &format!("Ch {} CC {} Value", offset / 128 + 1, offset % 128),
@@ -625,7 +668,9 @@ impl IEditControllerTrait for Controller {
         let Some(out) = out.as_mut() else {
             return kInvalidArgument;
         };
-        if let Some((_, field)) = field(id) {
+        if id == SYSEX_MODE_PARAM {
+            wstring(SysExMode::from_normalized(value).label(), out);
+        } else if let Some((_, field)) = field(id) {
             wstring(&label(field, denormalize(field, value)), out);
         } else if hidden(id) {
             wstring(&value.to_string(), out);
@@ -648,7 +693,15 @@ impl IEditControllerTrait for Controller {
         }
         let len = (0..128).find(|&i| *string.add(i) == 0).unwrap_or(128);
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(string.cast(), len));
-        if let Some((_, field)) = field(id) {
+        if id == SYSEX_MODE_PARAM {
+            if let Some(mode) = SysExMode::CHOICES
+                .into_iter()
+                .find(|mode| mode.label() == text)
+            {
+                *value = mode.normalized();
+                return kResultOk;
+            }
+        } else if let Some((_, field)) = field(id) {
             for step in 0..=STEPS[field] {
                 let norm = f64::from(step) / f64::from(STEPS[field]);
                 if text == label(field, denormalize(field, norm)) {
@@ -667,22 +720,34 @@ impl IEditControllerTrait for Controller {
         kResultFalse
     }
     unsafe fn normalizedParamToPlain(&self, id: ParamID, value: f64) -> f64 {
+        if id == SYSEX_MODE_PARAM {
+            return SysExMode::from_normalized(value).normalized();
+        }
         field(id).map_or(value, |(_, field)| {
             (value.clamp(0.0, 1.0) * f64::from(STEPS[field])).round()
         })
     }
     unsafe fn plainParamToNormalized(&self, id: ParamID, value: f64) -> f64 {
+        if id == SYSEX_MODE_PARAM {
+            return SysExMode::from_normalized(value).normalized();
+        }
         field(id).map_or(value, |(_, field)| {
             (value / f64::from(STEPS[field])).clamp(0.0, 1.0)
         })
     }
     unsafe fn getParamNormalized(&self, id: ParamID) -> f64 {
+        if id == SYSEX_MODE_PARAM {
+            return self.0.sysex_mode().normalized();
+        }
         field(id).map_or(0.0, |(gate, field)| {
             normalize(field, self.0.gates.lock().unwrap()[gate].0[field])
         })
     }
     unsafe fn setParamNormalized(&self, id: ParamID, value: f64) -> tresult {
-        if let Some((gate, field)) = field(id).filter(|_| value.is_finite()) {
+        if id == SYSEX_MODE_PARAM && value.is_finite() {
+            self.0.set_sysex_mode(SysExMode::from_normalized(value));
+            kResultOk
+        } else if let Some((gate, field)) = field(id).filter(|_| value.is_finite()) {
             self.0.gates.lock().unwrap()[gate].0[field] = denormalize(field, value);
             kResultOk
         } else if hidden(id) {
