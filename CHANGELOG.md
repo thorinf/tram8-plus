@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1
+
+- Keeps the VST3 editor at a fixed size when opening Settings or editing gate controls.
+- Opens color-matched dropdowns over the gate grid, with each menu aligned to its cell.
+
 ## 1.2.0
 
 - Rewrites the macOS VST3 bridge in Rust with a native GPUI editor.
