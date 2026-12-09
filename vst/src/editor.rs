@@ -17,6 +17,11 @@ use vst3::{Class, ComPtr, ComWrapper, Steinberg::*};
 
 const WIDTH: i32 = 560;
 const HEIGHT: i32 = 316;
+const GUTTER: f32 = 16.;
+const GATE_NUMBER_WIDTH: f32 = 32.;
+const COLUMN_GAP: f32 = 2.;
+const CELL_WIDTH: f32 = (WIDTH as f32 - 2. * GUTTER - GATE_NUMBER_WIDTH - 5. * COLUMN_GAP) / 5.;
+const CELL_HEIGHT: f32 = 28.;
 const BG: u32 = 0x1a1a1e;
 const CELL: u32 = 0x2d2d2d;
 const TEXT: u32 = 0xb3b3b3;
@@ -171,19 +176,19 @@ impl Editor {
         let values = self.gates[gate].0;
         let mode = values[2];
         div()
-            .h(px(28.))
+            .h(px(CELL_HEIGHT))
             .flex()
-            .gap(px(2.))
+            .gap(px(COLUMN_GAP))
             .child(
                 tile((gate + 1).to_string(), CELL, TEXT)
-                    .w(px(32.))
+                    .w(px(GATE_NUMBER_WIDTH))
                     .flex_none()
                     .text_size(px(13.))
                     .font_weight(FontWeight::BOLD),
             )
             .children(values.into_iter().enumerate().map(|(field, value)| {
                 if !Self::cell_visible(field, mode) {
-                    return div().flex_1().into_any_element();
+                    return div().w(px(CELL_WIDTH)).flex_none().into_any_element();
                 }
                 let color = if field >= 2 {
                     MODE_COLORS[mode as usize]
@@ -197,7 +202,8 @@ impl Editor {
                 tile(engine::label(field, value), CELL, color)
                     .id(("cell", gate * 5 + field))
                     .relative()
-                    .flex_1()
+                    .w(px(CELL_WIDTH))
+                    .flex_none()
                     .cursor_pointer()
                     .when(menu.is_some(), |cell| cell.bg(rgb(0x3d3d3d)))
                     .hover(|s| s.bg(rgb(0x3d3d3d)))
@@ -232,73 +238,66 @@ impl Editor {
         let count = engine::STEPS[field] + 1;
         let selected = self.gates[gate].0[field];
         let height = px(count.min(MENU_VISIBLE_ROWS) as f32 * MENU_ROW_HEIGHT);
-        let above = gate >= GATES / 2;
-        let anchor = if above {
-            Corner::BottomLeft
+        let menu_height = height + px(8.);
+        let top = if gate >= 3 {
+            -menu_height - px(4.)
         } else {
-            Corner::TopLeft
+            px(CELL_HEIGHT + 4.)
         };
-        let offset = if above { -4. } else { 32. };
-        div().absolute().top_0().left_0().child(deferred(
-            anchored()
-                .anchor(anchor)
-                .offset(point(px(0.), px(offset)))
-                .snap_to_window_with_margin(px(4.))
-                .child(
-                    div()
-                        .id(("dropdown", gate * 5 + field))
-                        .occlude()
-                        .w(px(if field == 1 { 137. } else { 102. }))
-                        .h(height + px(8.))
-                        .p(px(3.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(rgb(0x48484c))
-                        .bg(rgb(BG))
-                        .child(
-                            div()
-                                .id("options")
-                                .h(height)
-                                .overflow_y_scroll()
-                                .track_scroll(scroll)
-                                .flex()
-                                .flex_col()
-                                .children((0..count).map(|index| {
-                                    let value = first + index;
-                                    let active = value == selected;
-                                    let foreground = if field == 2 {
-                                        MODE_COLORS[value as usize]
+        deferred(
+            div().absolute().left_0().top(top).w(px(CELL_WIDTH)).child(
+                div()
+                    .id(("dropdown", gate * 5 + field))
+                    .occlude()
+                    .w_full()
+                    .h(menu_height)
+                    .p(px(3.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(0x48484c))
+                    .bg(rgb(BG))
+                    .child(
+                        div()
+                            .id("options")
+                            .h(height)
+                            .overflow_y_scroll()
+                            .track_scroll(scroll)
+                            .flex()
+                            .flex_col()
+                            .children((0..count).map(|index| {
+                                let value = first + index;
+                                let active = value == selected;
+                                let foreground = if field == 2 {
+                                    MODE_COLORS[value as usize]
+                                } else {
+                                    color
+                                };
+                                tile(
+                                    engine::label(field, value),
+                                    if active {
+                                        ORANGE
+                                    } else if index == cursor {
+                                        0x434348
                                     } else {
-                                        color
-                                    };
-                                    tile(
-                                        engine::label(field, value),
-                                        if active {
-                                            ORANGE
-                                        } else if index == cursor {
-                                            0x434348
-                                        } else {
-                                            CELL
-                                        },
-                                        if active { BG } else { foreground },
-                                    )
-                                    .id(("option", index as usize))
-                                    .h(px(MENU_ROW_HEIGHT))
-                                    .flex_none()
-                                    .justify_start()
-                                    .px(px(7.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x525258)).text_color(rgb(0xffffff)))
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.choose(gate, field, value, cx);
-                                            cx.stop_propagation();
-                                        },
-                                    ))
-                                })),
-                        ),
-                ),
-        ))
+                                        CELL
+                                    },
+                                    if active { BG } else { foreground },
+                                )
+                                .id(("option", index as usize))
+                                .h(px(MENU_ROW_HEIGHT))
+                                .flex_none()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x525258)).text_color(rgb(0xffffff)))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.choose(gate, field, value, cx);
+                                        cx.stop_propagation();
+                                    },
+                                ))
+                            })),
+                    ),
+            ),
+        )
     }
 
     fn dropdown_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
@@ -346,9 +345,9 @@ impl Render for Editor {
             .text_color(rgb(TEXT))
             .font_family("Menlo")
             .text_size(px(10.))
-            .px(px(16.))
+            .px(px(GUTTER))
             .pt(px(12.))
-            .pb(px(16.))
+            .pb(px(GUTTER))
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.dropdown.take().is_some() {
                     cx.notify();
@@ -418,7 +417,7 @@ impl Render for Editor {
                 d.child(
                     div()
                         .flex()
-                        .gap(px(2.))
+                        .gap(px(COLUMN_GAP))
                         .h(px(13.))
                         .mb(px(2.))
                         .text_size(px(9.))
@@ -426,8 +425,12 @@ impl Render for Editor {
                         .children(COLUMNS.into_iter().enumerate().map(|(i, title)| {
                             div()
                                 .pl(px(4.))
-                                .when(i == 0, |d| d.w(px(32.)).flex_none())
-                                .when(i != 0, |d| d.flex_1())
+                                .w(px(if i == 0 {
+                                    GATE_NUMBER_WIDTH
+                                } else {
+                                    CELL_WIDTH
+                                }))
+                                .flex_none()
                                 .child(title)
                         })),
                 )
