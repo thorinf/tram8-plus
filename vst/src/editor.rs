@@ -1,6 +1,6 @@
 #![allow(deprecated, non_snake_case, unexpected_cfgs)]
 
-use crate::engine::{self, Gate, SysExMode, GATES};
+use crate::engine::{self, Gate, SysExMode, GATES, PITCH_VOICE_FIELD};
 use crate::midi;
 use crate::plugin::EditorState;
 use cocoa::base::{id, nil};
@@ -42,15 +42,13 @@ const MENU_VISIBLE_ROWS: i32 = 6;
 struct Dropdown {
     gate: usize,
     field: usize,
+    column: usize,
     cursor: i32,
+    values: Vec<i32>,
     scroll: ScrollHandle,
 }
 
 impl Dropdown {
-    fn first_value(field: usize) -> i32 {
-        -i32::from(matches!(field, 0 | 1 | 3))
-    }
-
     fn keep_cursor_visible(&self) {
         self.scroll.scroll_to_item(self.cursor as usize);
     }
@@ -103,15 +101,16 @@ impl Editor {
         let now = Instant::now();
         let mut dirty =
             self.gates != gates || self.endpoint != endpoint || self.sysex_mode != sysex_mode;
-        self.gates = gates;
-        if self
-            .dropdown
-            .as_ref()
-            .is_some_and(|menu| !Self::cell_visible(menu.field, gates[menu.gate].0[2]))
-        {
+        if self.dropdown.as_ref().is_some_and(|menu| {
+            let old = self.gates[menu.gate];
+            let new = gates[menu.gate];
+            Self::column_field(new, menu.column) != Some(menu.field)
+                || menu.field == 3 && old.mpe_channel().is_some() != new.mpe_channel().is_some()
+        }) {
             self.dropdown = None;
             dirty = true;
         }
+        self.gates = gates;
         self.endpoint = endpoint;
         self.sysex_mode = sysex_mode;
         for (i, lamp) in self.indicators.iter_mut().enumerate() {
@@ -144,15 +143,30 @@ impl Editor {
         cx.notify();
     }
 
-    fn cell_visible(field: usize, mode: i32) -> bool {
-        match field {
-            3 => matches!(mode, 1 | 2),
-            4 => mode == 2,
-            _ => true,
+    fn column_field(gate: Gate, column: usize) -> Option<usize> {
+        match (column, gate.0[2]) {
+            (0 | 1, _) if gate.mpe_channel().is_some() => None,
+            (3, 1 | 2) | (4, 2) | (0..=2, _) => Some(column),
+            (4, 1) => Some(PITCH_VOICE_FIELD),
+            _ => None,
         }
     }
 
-    fn toggle_dropdown(&mut self, gate: usize, field: usize, cx: &mut Context<Self>) {
+    fn cell_value(gate: Gate, field: usize) -> i32 {
+        if field == 3 && gate.mpe_channel().is_some() {
+            gate.mpe_manager()
+        } else {
+            gate.0[field]
+        }
+    }
+
+    fn toggle_dropdown(
+        &mut self,
+        gate: usize,
+        column: usize,
+        field: usize,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .dropdown
             .as_ref()
@@ -160,10 +174,24 @@ impl Editor {
         {
             self.dropdown = None;
         } else {
+            let config = self.gates[gate];
+            let values = if field == 3 && config.mpe_channel().is_some() {
+                vec![0, 15]
+            } else {
+                let first = -i32::from(matches!(field, 0 | 1 | 3));
+                (first..=first + engine::STEPS[field]).collect::<Vec<_>>()
+            };
+            let selected = Self::cell_value(config, field);
+            let cursor = values
+                .iter()
+                .position(|&value| value == selected)
+                .unwrap_or(0) as i32;
             let menu = Dropdown {
                 gate,
                 field,
-                cursor: self.gates[gate].0[field] - Dropdown::first_value(field),
+                column,
+                cursor,
+                values,
                 scroll: ScrollHandle::new(),
             };
             menu.keep_cursor_visible();
@@ -173,8 +201,8 @@ impl Editor {
     }
 
     fn row(&self, gate: usize, cx: &Context<Self>) -> impl IntoElement {
-        let values = self.gates[gate].0;
-        let mode = values[2];
+        let config = self.gates[gate];
+        let mode = config.0[2];
         div()
             .h(px(CELL_HEIGHT))
             .flex()
@@ -186,10 +214,18 @@ impl Editor {
                     .text_size(px(13.))
                     .font_weight(FontWeight::BOLD),
             )
-            .children(values.into_iter().enumerate().map(|(field, value)| {
-                if !Self::cell_visible(field, mode) {
-                    return div().w(px(CELL_WIDTH)).flex_none().into_any_element();
+            .children((0..5).map(|column| {
+                if let Some(member) = config.mpe_channel().filter(|_| column < 2) {
+                    let value = if column == 0 { member } else { -1 };
+                    return tile(engine::label(column, value), CELL, MUTED)
+                        .w(px(CELL_WIDTH))
+                        .flex_none()
+                        .into_any_element();
                 }
+                let Some(field) = Self::column_field(config, column) else {
+                    return div().w(px(CELL_WIDTH)).flex_none().into_any_element();
+                };
+                let value = Self::cell_value(config, field);
                 let color = if field >= 2 {
                     MODE_COLORS[mode as usize]
                 } else {
@@ -200,7 +236,7 @@ impl Editor {
                     .as_ref()
                     .filter(|menu| (menu.gate, menu.field) == (gate, field));
                 tile(engine::label(field, value), CELL, color)
-                    .id(("cell", gate * 5 + field))
+                    .id(("cell", gate * 5 + column))
                     .relative()
                     .w(px(CELL_WIDTH))
                     .flex_none()
@@ -208,7 +244,7 @@ impl Editor {
                     .when(menu.is_some(), |cell| cell.bg(rgb(0x3d3d3d)))
                     .hover(|s| s.bg(rgb(0x3d3d3d)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_dropdown(gate, field, cx);
+                        this.toggle_dropdown(gate, column, field, cx);
                         cx.stop_propagation();
                     }))
                     .child(
@@ -230,14 +266,14 @@ impl Editor {
         let Dropdown {
             gate,
             field,
+            column,
             cursor,
+            values,
             scroll,
         } = menu;
-        let (gate, field, cursor) = (*gate, *field, *cursor);
-        let first = Dropdown::first_value(field);
-        let count = engine::STEPS[field] + 1;
-        let selected = self.gates[gate].0[field];
-        let height = px(count.min(MENU_VISIBLE_ROWS) as f32 * MENU_ROW_HEIGHT);
+        let (gate, field, column, cursor) = (*gate, *field, *column, *cursor as usize);
+        let selected = Self::cell_value(self.gates[gate], field);
+        let height = px(values.len().min(MENU_VISIBLE_ROWS as usize) as f32 * MENU_ROW_HEIGHT);
         let menu_height = height + px(8.);
         let top = if gate >= 3 {
             -menu_height - px(4.)
@@ -247,7 +283,7 @@ impl Editor {
         deferred(
             div().absolute().left_0().top(top).w(px(CELL_WIDTH)).child(
                 div()
-                    .id(("dropdown", gate * 5 + field))
+                    .id(("dropdown", gate * 5 + column))
                     .occlude()
                     .w_full()
                     .h(menu_height)
@@ -264,8 +300,7 @@ impl Editor {
                             .track_scroll(scroll)
                             .flex()
                             .flex_col()
-                            .children((0..count).map(|index| {
-                                let value = first + index;
+                            .children(values.iter().copied().enumerate().map(|(index, value)| {
                                 let active = value == selected;
                                 let foreground = if field == 2 {
                                     MODE_COLORS[value as usize]
@@ -283,7 +318,7 @@ impl Editor {
                                     },
                                     if active { BG } else { foreground },
                                 )
-                                .id(("option", index as usize))
+                                .id(("option", index))
                                 .h(px(MENU_ROW_HEIGHT))
                                 .flex_none()
                                 .cursor_pointer()
@@ -304,7 +339,7 @@ impl Editor {
         let Some(menu) = self.dropdown.as_mut() else {
             return false;
         };
-        let max = engine::STEPS[menu.field];
+        let max = menu.values.len() as i32 - 1;
         menu.cursor = match key {
             "up" => (menu.cursor - 1).max(0),
             "down" => (menu.cursor + 1).min(max),
@@ -312,7 +347,7 @@ impl Editor {
             "end" => max,
             "enter" => {
                 let (gate, field) = (menu.gate, menu.field);
-                let value = Dropdown::first_value(field) + menu.cursor;
+                let value = menu.values[menu.cursor as usize];
                 self.choose(gate, field, value, cx);
                 return true;
             }
@@ -538,7 +573,7 @@ pub fn preview() {
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("tram8+ GPUI Preview".into()),
+                title: Some("tram8+".into()),
                 ..Default::default()
             }),
             is_resizable: false,
@@ -857,6 +892,23 @@ pub fn smoke() {
             assert_eq!(state.gates.lock().unwrap()[0].0[1], 61);
             click(window, child, 291., 78.);
             run_events();
+            click(window, child, 291., 128.);
+            assert_eq!(state.gates.lock().unwrap()[0].0[2], 1);
+            run_events();
+            click(window, child, 492., 78.);
+            run_events();
+            key(window, child, "\u{f701}", 125);
+            key(window, child, "\r", 36);
+            assert_eq!(state.gates.lock().unwrap()[0].0[PITCH_VOICE_FIELD], 1);
+            run_events();
+            click(window, child, 397., 78.);
+            run_events();
+            key(window, child, "\u{f72b}", 119);
+            key(window, child, "\r", 36);
+            assert_eq!(state.gates.lock().unwrap()[0].0[3], 15);
+            run_events();
+            click(window, child, 291., 78.);
+            run_events();
             click(window, child, 291., 150.);
             assert_eq!(state.gates.lock().unwrap()[0].0[2], 2);
             run_events();
@@ -865,6 +917,8 @@ pub fn smoke() {
             key(window, child, "\u{f72b}", 119);
             key(window, child, "\r", 36);
             assert_eq!(state.gates.lock().unwrap()[0].0[4], 127);
+            assert_eq!(state.gates.lock().unwrap()[0].0[PITCH_VOICE_FIELD], 1);
+            state.gates.lock().unwrap()[0].0[PITCH_VOICE_FIELD] = 0;
             run_events();
             click(window, child, 93., 292.);
             run_events();
