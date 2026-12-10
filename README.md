@@ -25,7 +25,7 @@ Optional companion plugin that receives MIDI in the DAW and sends packed SysEx t
 CoreMIDI. Per-gate configuration of channel, note, and DAC mode (velocity, pitch, CC, off).
 
 <p align="center">
-  <img src="assets/vst-ui.png" alt="tram8+ VST UI" width="560">
+  <img src="assets/tram8-gpui-editor.png" alt="tram8+ VST UI" width="560">
 </p>
 
 Open **Settings** to choose a **MIDI output** and a **SysEx update** mode. **Fixed size** is the
