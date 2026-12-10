@@ -7,6 +7,7 @@ on:
       - 'vst/**'
       - 'protocol/**'
       - 'VERSION'
+      - 'rustfmt.toml'
       - 'rust-toolchain.toml'
       - '.github/workflows/build-vst.yml'
 
@@ -18,7 +19,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  engine:
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.scope.outputs.native }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check whether the native build is needed
+        id: scope
+        run: |
+          # Compare the tested merge commit to its base, including renames and deletions.
+          native_files="$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            vst VERSION rustfmt.toml rust-toolchain.toml .github/workflows/build-vst.yml \
+            ':(exclude)vst/src/engine.rs')"
+          if [ -n "$native_files" ]; then
+            echo 'native=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'native=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test the MIDI engine and project state
+        run: |
+          rustc --edition 2021 --test vst/src/engine.rs -o "$RUNNER_TEMP/tram8-engine-tests"
+          "$RUNNER_TEMP/tram8-engine-tests"
+
   vst:
+    needs: engine
+    if: needs.engine.outputs.native == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
