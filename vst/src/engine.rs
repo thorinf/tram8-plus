@@ -3,7 +3,8 @@ pub const FRAME_BYTES: usize = 19;
 pub const STATE_MAGIC: i32 = 0x54523853;
 const LEGACY_STATE_BYTES: usize = GATES * 20;
 const V1_STATE_BYTES: usize = 8 + LEGACY_STATE_BYTES;
-pub const STATE_BYTES: usize = V1_STATE_BYTES + 4;
+const V2_STATE_BYTES: usize = V1_STATE_BYTES + 4;
+pub const STATE_BYTES: usize = V2_STATE_BYTES + 4;
 pub const SYSEX_MODE_PARAM: u32 = 99;
 pub const PARAM_BASES: [u32; 5] = [100, 200, 300, 400, 500];
 pub const CC_BASE: u32 = 600;
@@ -88,44 +89,60 @@ pub fn denormalize(field: usize, value: f64) -> i32 {
 pub fn versioned_state_len(version: i32) -> Option<usize> {
     match version {
         1 => Some(V1_STATE_BYTES),
-        2 => Some(STATE_BYTES),
+        2 => Some(V2_STATE_BYTES),
+        3 => Some(STATE_BYTES),
         _ => None,
     }
 }
 
-pub fn encode(gates: [Gate; GATES], mode: SysExMode) -> ([u8; STATE_BYTES], usize) {
-    // Fixed size fits the original format, which older bridges can still read.
-    let (version, len) = match mode {
-        SysExMode::FixedSize => (1, V1_STATE_BYTES),
-        SysExMode::Efficient => (2, STATE_BYTES),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectState {
+    pub gates: [Gate; GATES],
+    pub mode: SysExMode,
+    // None follows the default destination. Zero is an explicit no-output choice.
+    pub midi_output: Option<i32>,
+}
+
+pub fn encode(state: ProjectState) -> ([u8; STATE_BYTES], usize) {
+    let (version, len) = match (state.midi_output, state.mode) {
+        (Some(_), _) => (3, STATE_BYTES),
+        (None, SysExMode::FixedSize) => (1, V1_STATE_BYTES),
+        (None, SysExMode::Efficient) => (2, V2_STATE_BYTES),
     };
     let mut bytes = [0; STATE_BYTES];
     for (out, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(
         [STATE_MAGIC, version]
             .into_iter()
-            .chain(gates.into_iter().flat_map(|g| g.0)),
+            .chain(state.gates.into_iter().flat_map(|g| g.0))
+            .chain([i32::from(state.mode == SysExMode::FixedSize)])
+            .chain(state.midi_output),
     ) {
         *out = word.to_le_bytes();
     }
     (bytes, len)
 }
 
-pub fn decode(bytes: &[u8]) -> Option<([Gate; GATES], SysExMode)> {
-    let (bytes, stride, mode) = if bytes.starts_with(&STATE_MAGIC.to_le_bytes()) {
+pub fn decode(bytes: &[u8]) -> Option<ProjectState> {
+    let (bytes, stride, mode, midi_output) = if bytes.starts_with(&STATE_MAGIC.to_le_bytes()) {
         let version = i32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
         if versioned_state_len(version)? != bytes.len() {
             return None;
         }
-        let mode = match &bytes[V1_STATE_BYTES..] {
+        let mode = match &bytes[V1_STATE_BYTES..bytes.len().min(V2_STATE_BYTES)] {
             [] | [1, 0, 0, 0] => SysExMode::FixedSize,
             [0, 0, 0, 0] => SysExMode::Efficient,
             _ => return None,
         };
-        (&bytes[8..V1_STATE_BYTES], 20, mode)
+        let midi_output = if version == 3 {
+            Some(i32::from_le_bytes(bytes[V2_STATE_BYTES..].try_into().ok()?))
+        } else {
+            None
+        };
+        (&bytes[8..V1_STATE_BYTES], 20, mode, midi_output)
     } else {
         match bytes.len() {
-            LEGACY_STATE_BYTES => (bytes, 20, SysExMode::FixedSize),
-            96 => (bytes, 12, SysExMode::FixedSize),
+            LEGACY_STATE_BYTES => (bytes, 20, SysExMode::FixedSize, None),
+            96 => (bytes, 12, SysExMode::FixedSize, None),
             _ => return None,
         }
     };
@@ -142,7 +159,11 @@ pub fn decode(bytes: &[u8]) -> Option<([Gate; GATES], SysExMode)> {
             };
         }
     }
-    Some((gates, mode))
+    Some(ProjectState {
+        gates,
+        mode,
+        midi_output,
+    })
 }
 
 #[derive(Clone, Copy, Default)]
@@ -552,11 +573,16 @@ mod tests {
     fn previous_sessions_decode_without_changing_the_format() {
         let mut gates = defaults();
         gates[0] = Gate([15, -1, 2, 3, 66]);
-        let (versioned, len) = encode(gates, SysExMode::FixedSize);
+        let mut project = ProjectState {
+            gates,
+            mode: SysExMode::FixedSize,
+            midi_output: None,
+        };
+        let (versioned, len) = encode(project);
         let versioned = &versioned[..len];
         assert_eq!(&versioned[..8], b"S8RT\x01\x00\x00\x00");
-        assert_eq!(decode(versioned), Some((gates, SysExMode::FixedSize)));
-        assert_eq!(decode(&versioned[8..]), Some((gates, SysExMode::FixedSize)));
+        assert_eq!(decode(versioned).as_ref(), Some(&project));
+        assert_eq!(decode(&versioned[8..]).as_ref(), Some(&project));
         let legacy = versioned[8..]
             .as_chunks::<20>()
             .0
@@ -564,23 +590,46 @@ mod tests {
             .flat_map(|gate| &gate[..12])
             .copied()
             .collect::<Vec<_>>();
-        gates[0].0[3..].copy_from_slice(&[-1, 1]);
-        assert_eq!(decode(&legacy), Some((gates, SysExMode::FixedSize)));
+        project.gates[0].0[3..].copy_from_slice(&[-1, 1]);
+        assert_eq!(decode(&legacy), Some(project));
         assert!(decode(&versioned[..len - 1]).is_none());
     }
 
     #[test]
     fn efficient_state_matches_v2_and_rejects_invalid_mode_words() {
-        let gates = defaults();
-        let (mut bytes, len) = encode(gates, SysExMode::Efficient);
-        assert_eq!(len, STATE_BYTES);
+        let mut project = ProjectState {
+            gates: defaults(),
+            mode: SysExMode::Efficient,
+            midi_output: None,
+        };
+        let (mut bytes, len) = encode(project);
+        assert_eq!(len, V2_STATE_BYTES);
         assert_eq!(&bytes[..8], b"S8RT\x02\x00\x00\x00");
-        assert_eq!(&bytes[V1_STATE_BYTES..], &[0; 4]);
-        assert_eq!(decode(&bytes), Some((gates, SysExMode::Efficient)));
+        assert_eq!(&bytes[V1_STATE_BYTES..len], &[0; 4]);
+        assert_eq!(decode(&bytes[..len]).as_ref(), Some(&project));
         assert!(decode(&bytes[..V1_STATE_BYTES]).is_none());
         bytes[V1_STATE_BYTES] = 1;
-        assert_eq!(decode(&bytes), Some((gates, SysExMode::FixedSize)));
+        project.mode = SysExMode::FixedSize;
+        assert_eq!(decode(&bytes[..len]), Some(project));
         bytes[V1_STATE_BYTES] = 2;
-        assert!(decode(&bytes).is_none());
+        assert!(decode(&bytes[..len]).is_none());
+    }
+
+    #[test]
+    fn saves_midi_output_with_either_sysex_mode() {
+        for mode in SysExMode::CHOICES {
+            for midi_output in [Some(-1234), Some(0)] {
+                let project = ProjectState {
+                    gates: defaults(),
+                    mode,
+                    midi_output,
+                };
+                let (bytes, len) = encode(project);
+                assert_eq!(len, STATE_BYTES);
+                assert_eq!(&bytes[..8], b"S8RT\x03\x00\x00\x00");
+                assert_eq!(decode(&bytes), Some(project));
+                assert!(decode(&bytes[..len - 4]).is_none());
+            }
+        }
     }
 }
