@@ -639,7 +639,7 @@ impl IEditControllerTrait for Controller {
         kNotImplemented
     }
     unsafe fn getParameterCount(&self) -> i32 {
-        (GATES * 5) as i32 + CC_COUNT as i32 + 1
+        (GATES * PARAM_BASES.len()) as i32 + CC_COUNT as i32 + 1
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
         let Some(info) = info.as_mut() else {
@@ -650,9 +650,22 @@ impl IEditControllerTrait for Controller {
         }
         let index = index as usize;
         *info = std::mem::zeroed();
-        if index < GATES * 5 {
-            let (gate, field) = (index / 5, index % 5);
-            let title = ["Channel", "Note", "DAC Mode", "DAC Channel", "CC Number"][field];
+        let original_gate_params = GATES * PITCH_VOICE_FIELD;
+        let voice_start = original_gate_params + 1 + CC_COUNT as usize;
+        if index < original_gate_params || index >= voice_start {
+            let (gate, field) = if index >= voice_start {
+                (index - voice_start, PITCH_VOICE_FIELD)
+            } else {
+                (index / PITCH_VOICE_FIELD, index % PITCH_VOICE_FIELD)
+            };
+            let title = [
+                "Channel",
+                "Note",
+                "DAC Mode",
+                "DAC Channel",
+                "CC Number",
+                "Pitch Voice",
+            ][field];
             wstring(title, &mut info.title);
             wstring(title, &mut info.shortTitle);
             info.id = PARAM_BASES[field] + gate as u32;
@@ -660,7 +673,7 @@ impl IEditControllerTrait for Controller {
             info.defaultNormalizedValue = normalize(field, defaults()[gate].0[field]);
             info.flags = ParameterInfo_::ParameterFlags_::kIsList
                 | ParameterInfo_::ParameterFlags_::kCanAutomate;
-        } else if index == GATES * 5 {
+        } else if index == original_gate_params {
             info.id = SYSEX_MODE_PARAM;
             wstring("SysEx Updates", &mut info.title);
             wstring("SysEx Updates", &mut info.shortTitle);
@@ -669,7 +682,7 @@ impl IEditControllerTrait for Controller {
             info.flags = ParameterInfo_::ParameterFlags_::kIsList
                 | ParameterInfo_::ParameterFlags_::kCanAutomate;
         } else {
-            let offset = index - GATES * 5 - 1;
+            let offset = index - original_gate_params - 1;
             info.id = CC_BASE + offset as u32;
             wstring(
                 &format!("Ch {} CC {} Value", offset / 128 + 1, offset % 128),

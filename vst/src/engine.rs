@@ -4,12 +4,14 @@ pub const STATE_MAGIC: i32 = 0x54523853;
 const LEGACY_STATE_BYTES: usize = GATES * 20;
 const V1_STATE_BYTES: usize = 8 + LEGACY_STATE_BYTES;
 const V2_STATE_BYTES: usize = V1_STATE_BYTES + 4;
-pub const STATE_BYTES: usize = V2_STATE_BYTES + 4;
+const V3_STATE_BYTES: usize = V2_STATE_BYTES + 4;
+pub const STATE_BYTES: usize = V3_STATE_BYTES + (1 + GATES) * 4;
 pub const SYSEX_MODE_PARAM: u32 = 99;
-pub const PARAM_BASES: [u32; 5] = [100, 200, 300, 400, 500];
+pub const PITCH_VOICE_FIELD: usize = 5;
+pub const PARAM_BASES: [u32; 6] = [100, 200, 300, 400, 500, 2700];
 pub const CC_BASE: u32 = 600;
 pub const CC_COUNT: u32 = 16 * 128;
-pub const STEPS: [i32; 5] = [16, 128, 3, 16, 127];
+pub const STEPS: [i32; 6] = [16, 128, 3, 16, 127, 15];
 pub const MODES: [&str; 4] = ["Velocity", "Pitch", "CC", "Off"];
 pub const NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -46,10 +48,32 @@ impl SysExMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Gate(pub [i32; 5]);
+pub struct Gate(pub [i32; 6]);
+
+impl Gate {
+    pub fn mpe_manager(self) -> i32 {
+        if self.0[3] == 15 {
+            15
+        } else {
+            0
+        }
+    }
+
+    pub fn mpe_channel(self) -> Option<i32> {
+        let voice = self.0[PITCH_VOICE_FIELD];
+        if self.0[2] != 1 || voice == 0 {
+            return None;
+        }
+        Some(if self.mpe_manager() == 15 {
+            15 - voice
+        } else {
+            voice
+        })
+    }
+}
 
 pub fn defaults() -> [Gate; GATES] {
-    std::array::from_fn(|i| Gate([-1, 60 + i as i32, 0, -1, 1]))
+    std::array::from_fn(|i| Gate([-1, 60 + i as i32, 0, -1, 1, 0]))
 }
 
 pub fn field(id: u32) -> Option<(usize, usize)> {
@@ -73,6 +97,8 @@ pub fn label(field: usize, value: i32) -> String {
         (0 | 3, _) => (value + 1).to_string(),
         (1, _) => pitch_name(value),
         (2, _) => MODES[value as usize].into(),
+        (PITCH_VOICE_FIELD, 0) => "Mono".into(),
+        (PITCH_VOICE_FIELD, voice) => format!("Voice {voice}"),
         _ => value.to_string(),
     }
 }
@@ -90,7 +116,8 @@ pub fn versioned_state_len(version: i32) -> Option<usize> {
     match version {
         1 => Some(V1_STATE_BYTES),
         2 => Some(V2_STATE_BYTES),
-        3 => Some(STATE_BYTES),
+        3 => Some(V3_STATE_BYTES),
+        4 => Some(STATE_BYTES),
         _ => None,
     }
 }
@@ -104,26 +131,37 @@ pub struct ProjectState {
 }
 
 pub fn encode(state: ProjectState) -> ([u8; STATE_BYTES], usize) {
-    let (version, len) = match (state.midi_output, state.mode) {
-        (Some(_), _) => (3, STATE_BYTES),
-        (None, SysExMode::FixedSize) => (1, V1_STATE_BYTES),
-        (None, SysExMode::Efficient) => (2, V2_STATE_BYTES),
+    let voices = state.gates.map(|g| g.0[PITCH_VOICE_FIELD]);
+    let version = match (voices != [0; GATES], state.midi_output, state.mode) {
+        (true, _, _) => 4,
+        (false, Some(_), _) => 3,
+        (false, None, SysExMode::Efficient) => 2,
+        (false, None, SysExMode::FixedSize) => 1,
     };
     let mut bytes = [0; STATE_BYTES];
     for (out, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(
         [STATE_MAGIC, version]
             .into_iter()
-            .chain(state.gates.into_iter().flat_map(|g| g.0))
+            .chain(
+                state
+                    .gates
+                    .into_iter()
+                    .flat_map(|Gate([ch, key, mode, dac_ch, cc, _])| [ch, key, mode, dac_ch, cc]),
+            )
             .chain([i32::from(state.mode == SysExMode::FixedSize)])
-            .chain(state.midi_output),
+            .chain([
+                state.midi_output.unwrap_or_default(),
+                i32::from(state.midi_output.is_some()),
+            ])
+            .chain(voices),
     ) {
         *out = word.to_le_bytes();
     }
-    (bytes, len)
+    (bytes, versioned_state_len(version).unwrap())
 }
 
 pub fn decode(bytes: &[u8]) -> Option<ProjectState> {
-    let (bytes, stride, mode, midi_output) = if bytes.starts_with(&STATE_MAGIC.to_le_bytes()) {
+    let (gate_bytes, stride, mode, midi_output) = if bytes.starts_with(&STATE_MAGIC.to_le_bytes()) {
         let version = i32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
         if versioned_state_len(version)? != bytes.len() {
             return None;
@@ -133,8 +171,19 @@ pub fn decode(bytes: &[u8]) -> Option<ProjectState> {
             [0, 0, 0, 0] => SysExMode::Efficient,
             _ => return None,
         };
-        let midi_output = if version == 3 {
-            Some(i32::from_le_bytes(bytes[V2_STATE_BYTES..].try_into().ok()?))
+        let has_output = if version == 4 {
+            match bytes[V3_STATE_BYTES..V3_STATE_BYTES + 4] {
+                [0, 0, 0, 0] => false,
+                [1, 0, 0, 0] => true,
+                _ => return None,
+            }
+        } else {
+            version == 3
+        };
+        let midi_output = if has_output {
+            Some(i32::from_le_bytes(
+                bytes[V2_STATE_BYTES..V3_STATE_BYTES].try_into().ok()?,
+            ))
         } else {
             None
         };
@@ -147,7 +196,7 @@ pub fn decode(bytes: &[u8]) -> Option<ProjectState> {
         }
     };
     let mut gates = defaults();
-    for (gate, words) in gates.iter_mut().zip(bytes.chunks_exact(stride)) {
+    for (gate, words) in gates.iter_mut().zip(gate_bytes.chunks_exact(stride)) {
         for (field, &word) in words.as_chunks::<4>().0.iter().enumerate() {
             let value = i32::from_le_bytes(word);
             gate.0[field] = match field {
@@ -157,6 +206,12 @@ pub fn decode(bytes: &[u8]) -> Option<ProjectState> {
                 4 => value.clamp(0, 127),
                 _ => value,
             };
+        }
+    }
+    if let Some(voices) = bytes.get(V3_STATE_BYTES + 4..) {
+        for (gate, &voice) in gates.iter_mut().zip(voices.as_chunks::<4>().0) {
+            gate.0[PITCH_VOICE_FIELD] =
+                i32::from_le_bytes(voice).clamp(0, STEPS[PITCH_VOICE_FIELD]);
         }
     }
     Some(ProjectState {
@@ -270,7 +325,7 @@ impl Engine {
     }
 
     fn cc_value(&self, gate: usize) -> u16 {
-        let [_, _, _, channel, cc] = self.gates[gate].0;
+        let [_, _, _, channel, cc, _] = self.gates[gate].0;
         let values = if channel < 0 {
             &self.any_cc
         } else {
@@ -294,28 +349,28 @@ impl Engine {
             if self.gates[gate].0[field] == value {
                 return;
             }
+            let old_member = self.gates[gate].mpe_channel();
             self.gates[gate].0[field] = value;
+            let member = self.gates[gate].mpe_channel();
             let mode = self.gates[gate].0[2];
             let bit = 1 << gate;
-            match field {
-                0 | 1 => {
-                    self.held[gate].len = 0;
-                    self.current.mask &= !bit;
-                    self.pulse.mask &= !bit;
-                    self.pulse_velocity &= !bit;
-                    if mode == 0 {
-                        self.current.dac[gate] = 0;
-                    }
+            if old_member != member || member.is_none() && matches!(field, 0 | 1) {
+                self.held[gate].len = 0;
+                self.current.mask &= !bit;
+                self.pulse.mask &= !bit;
+                self.pulse_velocity &= !bit;
+                if mode == 0 {
+                    self.current.dac[gate] = 0;
                 }
-                2 | 3 => {
-                    self.pitch_held[gate].len = 0;
-                    if field == 2 {
-                        self.pulse_velocity &= !bit;
-                    }
-                    self.current.dac[gate] = if mode == 2 { self.cc_value(gate) } else { 0 };
-                }
-                4 if mode == 2 => self.current.dac[gate] = self.cc_value(gate),
-                _ => {}
+            }
+            if field == 2 {
+                self.pulse_velocity &= !bit;
+            }
+            if old_member != member || field == 2 || field == 3 && member.is_none() {
+                self.pitch_held[gate].len = 0;
+                self.current.dac[gate] = if mode == 2 { self.cc_value(gate) } else { 0 };
+            } else if field == 4 && mode == 2 {
+                self.current.dac[gate] = self.cc_value(gate);
             }
         } else if let Some(index) = id.checked_sub(CC_BASE).filter(|i| *i < CC_COUNT) {
             let channel = (index / 128) as usize;
@@ -327,7 +382,7 @@ impl Engine {
                 self.any_cc[cc] = value;
                 self.cc_offsets[cc] = offset;
             }
-            for (gate, Gate([_, _, mode, dac_channel, cc_num])) in
+            for (gate, Gate([_, _, mode, dac_channel, cc_num, _])) in
                 self.gates.into_iter().enumerate()
             {
                 if mode == 2
@@ -350,9 +405,15 @@ impl Engine {
             pitch: pitch as u8,
             velocity: (velocity.clamp(0.0, 1.0) * 127.0).round() as u8,
         };
-        for (gate, Gate([ch, key, mode, dac_ch, _])) in self.gates.into_iter().enumerate() {
+        let channel = i32::from(channel);
+        for (gate, config) in self.gates.into_iter().enumerate() {
+            let [ch, key, mode, dac_ch, _, _] = config.0;
+            let member = config.mpe_channel();
             let bit = 1 << gate;
-            if (ch == -1 || ch == i32::from(channel)) && (key == -1 || key == i32::from(pitch)) {
+            if member.map_or(
+                (ch == -1 || ch == channel) && (key == -1 || key == i32::from(pitch)),
+                |member| member == channel,
+            ) {
                 if on {
                     self.held[gate].push(note);
                     if self.current.mask & bit == 0 {
@@ -377,7 +438,7 @@ impl Engine {
                     }
                 }
             }
-            if mode == 1 && (dac_ch == -1 || dac_ch == i32::from(channel)) {
+            if mode == 1 && member.map_or(dac_ch == -1 || dac_ch == channel, |m| m == channel) {
                 if on {
                     self.pitch_held[gate].push(note);
                 } else {
@@ -526,6 +587,45 @@ mod tests {
     }
 
     #[test]
+    fn pitch_voices_pair_the_gate_with_their_member_channel() {
+        let mut e = Engine::default();
+        let voice = PARAM_BASES[PITCH_VOICE_FIELD];
+        e.param(300, normalize(2, 1), 0);
+        e.param(301, normalize(2, 1), 0);
+        e.param(401, normalize(3, 15), 0);
+        e.param(voice, normalize(PITCH_VOICE_FIELD, 1), 0);
+        e.param(voice + 1, normalize(PITCH_VOICE_FIELD, 1), 0);
+
+        e.note(0, 60, 1.0);
+        e.note(2, 61, 1.0);
+        assert_eq!(e.current.mask, 0);
+        assert_eq!(e.current.dac, [0; GATES]);
+        e.note(1, 36, 1.0);
+        e.note(14, 48, 1.0);
+        assert_eq!(e.current.mask, 0b11);
+        assert_eq!(e.current.dac[..2], [PITCH[36] >> 4, PITCH[48] >> 4]);
+        e.note(1, 36, 0.0);
+        assert_eq!(e.current.mask, 0b10);
+        assert_eq!(e.current.dac[0], PITCH[36] >> 4);
+
+        e.param(voice + 1, normalize(PITCH_VOICE_FIELD, 2), 0);
+        assert_eq!(e.current.mask, 0);
+        assert_eq!(e.pulse.mask, 0b01);
+        e.note(14, 48, 1.0);
+        assert_eq!(e.current.mask, 0);
+        e.note(13, 49, 1.0);
+        assert_eq!(e.current.mask, 0b10);
+        e.param(voice + 1, 0.0, 0);
+        assert_eq!(e.current.mask, 0);
+
+        e.note(15, 48, 1.0);
+        e.note(15, 49, 1.0);
+        e.note(15, 49, 0.0);
+        assert_eq!(e.current.mask, 0);
+        assert_eq!(e.current.dac[1], PITCH[48] >> 4);
+    }
+
+    #[test]
     fn full_frame_matches_firmware_wire_format() {
         let mut e = Engine {
             current: Output {
@@ -572,7 +672,7 @@ mod tests {
     #[test]
     fn previous_sessions_decode_without_changing_the_format() {
         let mut gates = defaults();
-        gates[0] = Gate([15, -1, 2, 3, 66]);
+        gates[0] = Gate([15, -1, 2, 3, 66, 0]);
         let mut project = ProjectState {
             gates,
             mode: SysExMode::FixedSize,
@@ -590,7 +690,7 @@ mod tests {
             .flat_map(|gate| &gate[..12])
             .copied()
             .collect::<Vec<_>>();
-        project.gates[0].0[3..].copy_from_slice(&[-1, 1]);
+        project.gates[0].0[3..].copy_from_slice(&[-1, 1, 0]);
         assert_eq!(decode(&legacy), Some(project));
         assert!(decode(&versioned[..len - 1]).is_none());
     }
@@ -625,11 +725,28 @@ mod tests {
                     midi_output,
                 };
                 let (bytes, len) = encode(project);
-                assert_eq!(len, STATE_BYTES);
+                assert_eq!(len, V3_STATE_BYTES);
                 assert_eq!(&bytes[..8], b"S8RT\x03\x00\x00\x00");
-                assert_eq!(decode(&bytes), Some(project));
+                assert_eq!(decode(&bytes[..len]), Some(project));
                 assert!(decode(&bytes[..len - 4]).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn saves_pitch_voice_separately_from_cc_number_and_midi_output() {
+        for midi_output in [None, Some(0), Some(i32::MIN)] {
+            let mut project = ProjectState {
+                gates: defaults(),
+                mode: SysExMode::Efficient,
+                midi_output,
+            };
+            project.gates[0] = Gate([-1, 60, 1, 15, 66, 15]);
+            let (bytes, len) = encode(project);
+            assert_eq!(len, STATE_BYTES);
+            assert_eq!(&bytes[..8], b"S8RT\x04\x00\x00\x00");
+            assert_eq!(decode(&bytes), Some(project));
+            assert!(decode(&bytes[..len - 4]).is_none());
         }
     }
 }
