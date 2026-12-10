@@ -8,16 +8,20 @@ use cocoa::foundation::{NSPoint, NSRect, NSSize};
 use gpui::{prelude::*, *};
 use objc::{msg_send, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::{c_void, CStr};
 use std::ptr;
-use std::rc::Rc;
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 use std::time::{Duration, Instant};
-use vst3::{Class, ComPtr, ComRef, ComWrapper, Steinberg::*};
+use vst3::{Class, ComPtr, ComWrapper, Steinberg::*};
 
 const WIDTH: i32 = 560;
 const HEIGHT: i32 = 316;
+const GUTTER: f32 = 16.;
+const GATE_NUMBER_WIDTH: f32 = 32.;
+const COLUMN_GAP: f32 = 2.;
+const CELL_WIDTH: f32 = (WIDTH as f32 - 2. * GUTTER - GATE_NUMBER_WIDTH - 5. * COLUMN_GAP) / 5.;
+const CELL_HEIGHT: f32 = 28.;
 const BG: u32 = 0x1a1a1e;
 const CELL: u32 = 0x2d2d2d;
 const TEXT: u32 = 0xb3b3b3;
@@ -25,28 +29,47 @@ const MUTED: u32 = 0x88888d;
 const ORANGE: u32 = 0xe6802e;
 const MODE_COLORS: [u32; 4] = [0x64c67b, 0x77b4e8, 0xe1b478, MUTED];
 const COLUMNS: [&str; 6] = ["#", "Ch", "Note", "DAC", "DAC Ch", "DAC Val"];
-type Resize = dyn Fn(i32, &mut Window, &mut Context<Editor>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Closed,
+    Settings,
+}
+
+const MENU_ROW_HEIGHT: f32 = 22.;
+const MENU_VISIBLE_ROWS: i32 = 6;
+
+struct Dropdown {
+    gate: usize,
+    field: usize,
+    cursor: i32,
+    scroll: ScrollHandle,
+}
+
+impl Dropdown {
+    fn first_value(field: usize) -> i32 {
+        -i32::from(matches!(field, 0 | 1 | 3))
+    }
+
+    fn keep_cursor_visible(&self) {
+        self.scroll.scroll_to_item(self.cursor as usize);
+    }
+}
 
 struct Editor {
     state: Arc<EditorState>,
-    editing: Option<(usize, usize)>,
-    settings_open: bool,
+    panel: Panel,
+    dropdown: Option<Dropdown>,
     ports: Vec<(u32, String)>,
     gates: [Gate; GATES],
     endpoint: u32,
     sysex_mode: SysExMode,
     indicators: [Option<Instant>; 2],
     focus: FocusHandle,
-    resize: Rc<Resize>,
 }
 
 impl Editor {
-    fn new(
-        state: Arc<EditorState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        resize: impl Fn(i32, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Self {
+    fn new(state: Arc<EditorState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let poll = async move |view: WeakEntity<Self>, cx: &mut AsyncWindowContext| loop {
             Timer::after(Duration::from_millis(33)).await;
             if view.update(cx, |this, cx| this.refresh(cx)).is_err() {
@@ -61,15 +84,14 @@ impl Editor {
         let sysex_mode = state.sysex_mode();
         Self {
             state,
-            editing: None,
-            settings_open: false,
-            ports: midi::destinations(),
+            panel: Panel::Closed,
+            dropdown: None,
+            ports: Vec::new(),
             gates,
             endpoint,
             sysex_mode,
             indicators: [None; 2],
             focus,
-            resize: Rc::new(resize),
         }
     }
 
@@ -82,6 +104,14 @@ impl Editor {
         let mut dirty =
             self.gates != gates || self.endpoint != endpoint || self.sysex_mode != sysex_mode;
         self.gates = gates;
+        if self
+            .dropdown
+            .as_ref()
+            .is_some_and(|menu| !Self::cell_visible(menu.field, gates[menu.gate].0[2]))
+        {
+            self.dropdown = None;
+            dirty = true;
+        }
         self.endpoint = endpoint;
         self.sysex_mode = sysex_mode;
         for (i, lamp) in self.indicators.iter_mut().enumerate() {
@@ -98,154 +128,199 @@ impl Editor {
         }
     }
 
-    fn redraw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let height = if self.settings_open {
-            HEIGHT + (self.ports.len() as i32 + 1).min(9) * 24 + 60
-        } else {
-            match self.editing.map(|(_, field)| field) {
-                Some(1) => HEIGHT + 278,
-                Some(4) => HEIGHT + 196,
-                Some(_) => HEIGHT + 48,
-                None => HEIGHT,
-            }
-        };
-        (self.resize.clone())(height, window, cx);
+    fn show_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        if panel == Panel::Settings && self.panel != Panel::Settings {
+            self.ports = midi::destinations();
+        }
+        self.panel = panel;
+        self.dropdown = None;
         cx.notify();
     }
 
-    fn toggle(&mut self, gate: usize, field: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let current = Some((gate, field));
-        self.editing = if self.editing == current {
-            None
-        } else {
-            current
-        };
-        self.settings_open = false;
-        self.redraw(window, cx);
-    }
-
-    fn set(&mut self, gate: usize, field: usize, value: i32, cx: &mut Context<Self>) {
+    fn choose(&mut self, gate: usize, field: usize, value: i32, cx: &mut Context<Self>) {
         self.state.edit(gate, field, value);
         self.gates[gate].0[field] = value;
+        self.dropdown = None;
+        cx.notify();
+    }
+
+    fn cell_visible(field: usize, mode: i32) -> bool {
+        match field {
+            3 => matches!(mode, 1 | 2),
+            4 => mode == 2,
+            _ => true,
+        }
+    }
+
+    fn toggle_dropdown(&mut self, gate: usize, field: usize, cx: &mut Context<Self>) {
+        if self
+            .dropdown
+            .as_ref()
+            .is_some_and(|menu| (menu.gate, menu.field) == (gate, field))
+        {
+            self.dropdown = None;
+        } else {
+            let menu = Dropdown {
+                gate,
+                field,
+                cursor: self.gates[gate].0[field] - Dropdown::first_value(field),
+                scroll: ScrollHandle::new(),
+            };
+            menu.keep_cursor_visible();
+            self.dropdown = Some(menu);
+        }
         cx.notify();
     }
 
     fn row(&self, gate: usize, cx: &Context<Self>) -> impl IntoElement {
         let values = self.gates[gate].0;
-        let mode = values[2] as usize;
-        let selected = self.editing.is_some_and(|(i, _)| i == gate);
+        let mode = values[2];
         div()
-            .h(px(28.))
+            .h(px(CELL_HEIGHT))
             .flex()
-            .gap(px(2.))
+            .gap(px(COLUMN_GAP))
             .child(
-                tile(
-                    (gate + 1).to_string(),
-                    if selected { ORANGE } else { CELL },
-                    if selected { BG } else { TEXT },
-                )
-                .w(px(32.))
-                .flex_none()
-                .text_size(px(13.))
-                .font_weight(FontWeight::BOLD),
+                tile((gate + 1).to_string(), CELL, TEXT)
+                    .w(px(GATE_NUMBER_WIDTH))
+                    .flex_none()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::BOLD),
             )
             .children(values.into_iter().enumerate().map(|(field, value)| {
-                if field == 3 && !matches!(mode, 1 | 2) || field == 4 && mode != 2 {
-                    return div().flex_1().into_any_element();
+                if !Self::cell_visible(field, mode) {
+                    return div().w(px(CELL_WIDTH)).flex_none().into_any_element();
                 }
-                let color = if field >= 2 { MODE_COLORS[mode] } else { TEXT };
-                let editing = self.editing == Some((gate, field));
-                tile(
-                    engine::label(field, value),
-                    if editing { 0x444444 } else { CELL },
-                    color,
-                )
-                .id(("cell", gate * 5 + field))
-                .flex_1()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x3d3d3d)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if field == 2 {
-                        this.set(gate, field, (value + 1) % 4, cx);
-                        if this.editing.is_some_and(|(i, f)| i == gate && f >= 3) {
-                            this.editing = None;
-                            this.redraw(window, cx);
-                        }
-                    } else {
-                        this.toggle(gate, field, window, cx);
-                    }
-                }))
-                .into_any_element()
+                let color = if field >= 2 {
+                    MODE_COLORS[mode as usize]
+                } else {
+                    TEXT
+                };
+                let menu = self
+                    .dropdown
+                    .as_ref()
+                    .filter(|menu| (menu.gate, menu.field) == (gate, field));
+                tile(engine::label(field, value), CELL, color)
+                    .id(("cell", gate * 5 + field))
+                    .relative()
+                    .w(px(CELL_WIDTH))
+                    .flex_none()
+                    .cursor_pointer()
+                    .when(menu.is_some(), |cell| cell.bg(rgb(0x3d3d3d)))
+                    .hover(|s| s.bg(rgb(0x3d3d3d)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_dropdown(gate, field, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(5.))
+                            .text_size(px(8.))
+                            .text_color(rgb(MUTED))
+                            .child("▾"),
+                    )
+                    .when_some(menu, |cell, menu| {
+                        cell.child(self.dropdown_menu(menu, color, cx))
+                    })
+                    .into_any_element()
             }))
     }
 
-    fn picker(&self, gate: usize, field: usize, cx: &Context<Self>) -> impl IntoElement {
-        let (columns, count, name) = match field {
-            0 => (17, 17, "Channel"),
-            1 => (12, 129, "Note"),
-            3 => (17, 17, "DAC Channel"),
-            _ => (16, 128, "CC Number"),
-        };
+    fn dropdown_menu(&self, menu: &Dropdown, color: u32, cx: &Context<Self>) -> impl IntoElement {
+        let Dropdown {
+            gate,
+            field,
+            cursor,
+            scroll,
+        } = menu;
+        let (gate, field, cursor) = (*gate, *field, *cursor);
+        let first = Dropdown::first_value(field);
+        let count = engine::STEPS[field] + 1;
         let selected = self.gates[gate].0[field];
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .pt(px(10.))
-            .child(
+        let height = px(count.min(MENU_VISIBLE_ROWS) as f32 * MENU_ROW_HEIGHT);
+        let menu_height = height + px(8.);
+        let top = if gate >= 3 {
+            -menu_height - px(4.)
+        } else {
+            px(CELL_HEIGHT + 4.)
+        };
+        deferred(
+            div().absolute().left_0().top(top).w(px(CELL_WIDTH)).child(
                 div()
-                    .mb(px(4.))
-                    .text_color(rgb(MUTED))
-                    .child(format!("Gate {}  /  {name}", gate + 1)),
-            )
-            .when(field == 1, |panel| {
-                panel.child(div().flex().children(engine::NOTE_NAMES.map(|n| {
-                    div()
-                        .flex_1()
-                        .text_center()
-                        .text_size(px(9.))
-                        .text_color(rgb(MUTED))
-                        .child(n)
-                })))
-            })
-            .children((0..count).step_by(columns).map(|start| {
-                div()
-                    .flex()
-                    .gap(px(1.))
-                    .h(px(20.))
-                    .children((start..start + columns).map(|i| {
-                        if i >= count {
-                            return div().flex_1().into_any_element();
-                        }
-                        let value =
-                            if (field == 0 || field == 3) && i == 16 || field == 1 && i == 128 {
-                                -1
-                            } else {
-                                i as i32
-                            };
-                        let label = if value < 0 {
-                            "Any".into()
-                        } else if field == 0 || field == 3 {
-                            (value + 1).to_string()
-                        } else {
-                            value.to_string()
-                        };
-                        let active = value == selected;
-                        tile(
-                            label,
-                            if active { ORANGE } else { CELL },
-                            if active { BG } else { TEXT },
-                        )
-                        .flex_1()
-                        .id(("choice", i))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x464646)))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.set(gate, field, value, cx)),
-                        )
-                        .into_any_element()
-                    }))
-            }))
+                    .id(("dropdown", gate * 5 + field))
+                    .occlude()
+                    .w_full()
+                    .h(menu_height)
+                    .p(px(3.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(0x48484c))
+                    .bg(rgb(BG))
+                    .child(
+                        div()
+                            .id("options")
+                            .h(height)
+                            .overflow_y_scroll()
+                            .track_scroll(scroll)
+                            .flex()
+                            .flex_col()
+                            .children((0..count).map(|index| {
+                                let value = first + index;
+                                let active = value == selected;
+                                let foreground = if field == 2 {
+                                    MODE_COLORS[value as usize]
+                                } else {
+                                    color
+                                };
+                                tile(
+                                    engine::label(field, value),
+                                    if active {
+                                        ORANGE
+                                    } else if index == cursor {
+                                        0x434348
+                                    } else {
+                                        CELL
+                                    },
+                                    if active { BG } else { foreground },
+                                )
+                                .id(("option", index as usize))
+                                .h(px(MENU_ROW_HEIGHT))
+                                .flex_none()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x525258)).text_color(rgb(0xffffff)))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.choose(gate, field, value, cx);
+                                        cx.stop_propagation();
+                                    },
+                                ))
+                            })),
+                    ),
+            ),
+        )
+    }
+
+    fn dropdown_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.dropdown.as_mut() else {
+            return false;
+        };
+        let max = engine::STEPS[menu.field];
+        menu.cursor = match key {
+            "up" => (menu.cursor - 1).max(0),
+            "down" => (menu.cursor + 1).min(max),
+            "home" => 0,
+            "end" => max,
+            "enter" => {
+                let (gate, field) = (menu.gate, menu.field);
+                let value = Dropdown::first_value(field) + menu.cursor;
+                self.choose(gate, field, value, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        menu.keep_cursor_visible();
+        cx.notify();
+        true
     }
 }
 
@@ -266,19 +341,24 @@ impl Render for Editor {
             .id("editor")
             .track_focus(&self.focus)
             .size_full()
-            .when(self.settings_open, |d| d.overflow_y_scroll())
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Menlo")
             .text_size(px(10.))
-            .px(px(16.))
-            .py(px(12.))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && (this.settings_open || this.editing.is_some())
-                {
-                    this.settings_open = false;
-                    this.editing = None;
-                    this.redraw(window, cx);
+            .px(px(GUTTER))
+            .pt(px(12.))
+            .pb(px(GUTTER))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.dropdown.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let key = event.keystroke.key.as_str();
+                if key == "escape" && (this.panel != Panel::Closed || this.dropdown.is_some()) {
+                    this.show_panel(Panel::Closed, cx);
+                    cx.stop_propagation();
+                } else if this.dropdown_key(key, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -318,117 +398,134 @@ impl Render for Editor {
                                     .ml(px(6.))
                                     .px(px(4.))
                                     .rounded(px(3.))
-                                    .when(self.settings_open, |d| d.bg(rgb(CELL)))
+                                    .when(self.panel == Panel::Settings, |d| d.bg(rgb(CELL)))
                                     .hover(|s| s.bg(rgb(CELL)))
                                     .child("Settings")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings_open = !this.settings_open;
-                                        this.editing = None;
-                                        if this.settings_open {
-                                            this.ports = midi::destinations();
-                                        }
-                                        this.redraw(window, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let panel = if this.panel == Panel::Settings {
+                                            Panel::Closed
+                                        } else {
+                                            Panel::Settings
+                                        };
+                                        this.show_panel(panel, cx);
                                     })),
                             ),
                     ),
             )
-            .child(div().h(px(1.)).bg(rgb(0x373737)).my(px(7.)))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .mb(px(2.))
-                    .text_size(px(9.))
-                    .text_color(rgb(MUTED))
-                    .children(COLUMNS.into_iter().enumerate().map(|(i, title)| {
-                        div()
-                            .pl(px(4.))
-                            .when(i == 0, |d| d.w(px(32.)).flex_none())
-                            .when(i != 0, |d| d.flex_1())
-                            .child(title)
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children((0..GATES).map(|gate| self.row(gate, cx))),
-            )
-            .when_some(self.editing, |d, (gate, field)| {
-                d.child(self.picker(gate, field, cx))
-            })
-            .when(self.settings_open, |d| {
+            .child(div().h(px(1.)).bg(rgb(0x373737)).my(px(5.)))
+            .when(self.panel == Panel::Closed, |d| {
                 d.child(
                     div()
-                        .pt(px(10.))
+                        .flex()
+                        .gap(px(COLUMN_GAP))
+                        .h(px(13.))
+                        .mb(px(2.))
+                        .text_size(px(9.))
+                        .text_color(rgb(MUTED))
+                        .children(COLUMNS.into_iter().enumerate().map(|(i, title)| {
+                            div()
+                                .pl(px(4.))
+                                .w(px(if i == 0 {
+                                    GATE_NUMBER_WIDTH
+                                } else {
+                                    CELL_WIDTH
+                                }))
+                                .flex_none()
+                                .child(title)
+                        })),
+                )
+                .child(
+                    div()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(
-                            div()
-                                .mb(px(4.))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(div().text_color(rgb(MUTED)).child("SysEx updates"))
-                                .children(SysExMode::CHOICES.into_iter().enumerate().map(
-                                    |(index, mode)| {
-                                        let active = mode == self.sysex_mode;
-                                        tile(
-                                            mode.label(),
-                                            if active { ORANGE } else { CELL },
-                                            if active { BG } else { TEXT },
-                                        )
-                                        .id(("sysex-mode", index))
-                                        .h(px(22.))
-                                        .w(px(76.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0x454545)))
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.state.edit_sysex_mode(mode);
-                                                this.sysex_mode = mode;
-                                                cx.notify();
-                                            }),
-                                        )
-                                    },
-                                )),
-                        )
-                        .child(div().text_color(rgb(MUTED)).child("MIDI Output"))
-                        .children(
-                            std::iter::once((0, "(none)"))
-                                .chain(self.ports.iter().map(|(id, name)| (*id, name.as_str())))
-                                .map(|(endpoint, name)| {
-                                    let active = endpoint == self.endpoint;
-                                    tile(
-                                        name.to_owned(),
-                                        if active { ORANGE } else { CELL },
-                                        if active { BG } else { TEXT },
-                                    )
-                                    .id(("port", endpoint as usize))
-                                    .h(px(22.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x454545)))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.state.select(endpoint);
-                                            this.endpoint = endpoint;
-                                            this.settings_open = false;
-                                            this.redraw(window, cx);
-                                        },
-                                    ))
-                                }),
-                        ),
+                        .children((0..GATES).map(|gate| self.row(gate, cx))),
                 )
+            })
+            .map(|d| match self.panel {
+                Panel::Closed => d,
+                Panel::Settings => {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .mb(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(div().text_color(rgb(MUTED)).child("SysEx updates"))
+                                    .children(SysExMode::CHOICES.into_iter().enumerate().map(
+                                        |(index, mode)| {
+                                            let active = mode == self.sysex_mode;
+                                            tile(
+                                                mode.label(),
+                                                if active { ORANGE } else { CELL },
+                                                if active { BG } else { TEXT },
+                                            )
+                                            .id(("sysex-mode", index))
+                                            .h(px(22.))
+                                            .w(px(76.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(0x454545)))
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.state.edit_sysex_mode(mode);
+                                                    this.sysex_mode = mode;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        },
+                                    )),
+                            )
+                            .child(div().text_color(rgb(MUTED)).child("MIDI Output"))
+                            .child(
+                                div()
+                                    .id("midi-outputs")
+                                    .max_h(px(8. * 24.))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .children(
+                                        std::iter::once((0, "(none)"))
+                                            .chain(
+                                                self.ports
+                                                    .iter()
+                                                    .map(|(id, name)| (*id, name.as_str())),
+                                            )
+                                            .map(|(endpoint, name)| {
+                                                let active = endpoint == self.endpoint;
+                                                tile(
+                                                    name.to_owned(),
+                                                    if active { ORANGE } else { CELL },
+                                                    if active { BG } else { TEXT },
+                                                )
+                                                .id(("port", endpoint as usize))
+                                                .h(px(22.))
+                                                .flex_none()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0x454545)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.select(endpoint);
+                                                    this.endpoint = endpoint;
+                                                    this.show_panel(Panel::Closed, cx);
+                                                }))
+                                            }),
+                                    ),
+                            ),
+                    )
+                }
             })
     }
 }
 
-fn bounds(height: i32) -> WindowBounds {
+fn bounds() -> WindowBounds {
     WindowBounds::Windowed(Bounds::new(
         point(px(0.), px(0.)),
-        size(px(WIDTH as f32), px(height as f32)),
+        size(px(WIDTH as f32), px(HEIGHT as f32)),
     ))
 }
 
@@ -448,21 +545,11 @@ pub fn preview() {
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
-            cx.new(|cx| {
-                Editor::new(Arc::default(), window, cx, |height, window, _| {
-                    window.resize(size(px(WIDTH as f32), px(height as f32)));
-                })
-            })
+            cx.new(|cx| Editor::new(Arc::default(), window, cx))
         })
         .expect("open GPUI preview");
         cx.activate(true);
     });
-}
-
-struct ViewFrame {
-    frame: Cell<*mut IPlugFrame>,
-    view: Cell<*mut IPlugView>,
-    requested_height: Cell<i32>,
 }
 
 struct Mounted {
@@ -472,9 +559,7 @@ struct Mounted {
 
 struct PlugView {
     state: Arc<EditorState>,
-    frame: Rc<ViewFrame>,
     mounted: RefCell<Option<Mounted>>,
-    height: Cell<i32>,
 }
 
 thread_local! {
@@ -485,20 +570,13 @@ pub(crate) fn create(state: Arc<EditorState>) -> *mut IPlugView {
     if !is_main_thread() {
         return ptr::null_mut();
     }
-    let frame = Rc::new(ViewFrame {
-        frame: Cell::new(ptr::null_mut()),
-        view: Cell::new(ptr::null_mut()),
-        requested_height: Cell::new(HEIGHT),
-    });
-    let wrapper = ComWrapper::new(PlugView {
+    ComWrapper::new(PlugView {
         state,
-        frame: frame.clone(),
         mounted: RefCell::new(None),
-        height: Cell::new(HEIGHT),
-    });
-    let view = wrapper.to_com_ptr::<IPlugView>().unwrap().into_raw();
-    frame.view.set(view);
-    view
+    })
+    .to_com_ptr::<IPlugView>()
+    .unwrap()
+    .into_raw()
 }
 
 fn is_main_thread() -> bool {
@@ -508,12 +586,12 @@ fn is_main_thread() -> bool {
     unsafe { pthread_main_np() != 0 }
 }
 
-fn rect(height: i32) -> ViewRect {
+fn rect() -> ViewRect {
     ViewRect {
         left: 0,
         top: 0,
         right: WIDTH,
-        bottom: height,
+        bottom: HEIGHT,
     }
 }
 
@@ -537,7 +615,6 @@ impl PlugView {
 
 impl Drop for PlugView {
     fn drop(&mut self) {
-        self.frame.view.set(ptr::null_mut());
         self.unmount();
     }
 }
@@ -562,41 +639,21 @@ impl IPlugViewTrait for PlugView {
         self.unmount();
         self.state.query_port();
         let opts = WindowOptions {
-            window_bounds: Some(bounds(self.height.get())),
+            window_bounds: Some(bounds()),
             show: false,
             focus: false,
+            is_resizable: false,
             ..Default::default()
         };
         let mounted = GPUI.with(|app| {
             app.update(|cx| {
                 let handle = cx
                     .open_embedded_window(opts, parent, |window, cx| {
-                        cx.new(|cx| {
-                            Editor::new(self.state.clone(), window, cx, {
-                                let frame = self.frame.clone();
-                                move |height, _, cx| {
-                                    frame.requested_height.set(height);
-                                    let frame = frame.clone();
-                                    // A host may call onSize synchronously from resizeView.
-                                    cx.foreground_executor()
-                                        .spawn(async move {
-                                            let view = frame.view.get();
-                                            if !view.is_null()
-                                                && frame.requested_height.get() == height
-                                            {
-                                                unsafe {
-                                                    if let Some(host) =
-                                                        ComRef::from_raw(frame.frame.get())
-                                                    {
-                                                        host.resizeView(view, &mut rect(height));
-                                                    }
-                                                }
-                                            }
-                                        })
-                                        .detach();
-                                }
-                            })
-                        })
+                        if let Some(view) = native_view(window) {
+                            // The editor has a fixed size inside the host's view.
+                            let _: () = msg_send![view, setAutoresizingMask: 0usize];
+                        }
+                        cx.new(|cx| Editor::new(self.state.clone(), window, cx))
                     })
                     .ok()?;
                 Some(Mounted {
@@ -617,7 +674,6 @@ impl IPlugViewTrait for PlugView {
             return kResultFalse;
         }
         self.unmount();
-        self.frame.requested_height.set(HEIGHT);
         kResultOk
     }
     unsafe fn onWheel(&self, _: f32) -> tresult {
@@ -633,23 +689,17 @@ impl IPlugViewTrait for PlugView {
         let Some(out) = out.as_mut() else {
             return kInvalidArgument;
         };
-        *out = rect(self.height.get());
+        *out = rect();
         kResultOk
     }
     unsafe fn onSize(&self, new: *mut ViewRect) -> tresult {
         let Some(new) = new.as_ref() else {
             return kInvalidArgument;
         };
-        let height = new.bottom.saturating_sub(new.top).clamp(HEIGHT, 800);
-        self.height.set(height);
-        let view = self.mounted.borrow_mut().as_mut().and_then(|m| {
-            m.window
-                .update(&mut m.app, |_, window, _| native_view(window))
-                .ok()
-                .flatten()
-        });
-        if let Some(view) = view {
-            let _: () = msg_send![view, setFrame: NSRect::new(NSPoint::new(0., 0.), NSSize::new(f64::from(WIDTH), f64::from(height)))];
+        if new.right.saturating_sub(new.left) != WIDTH
+            || new.bottom.saturating_sub(new.top) != HEIGHT
+        {
+            return kResultFalse;
         }
         kResultOk
     }
@@ -670,18 +720,17 @@ impl IPlugViewTrait for PlugView {
         }
         kResultOk
     }
-    unsafe fn setFrame(&self, frame: *mut IPlugFrame) -> tresult {
-        self.frame.frame.set(frame);
+    unsafe fn setFrame(&self, _: *mut IPlugFrame) -> tresult {
         kResultOk
     }
     unsafe fn canResize(&self) -> tresult {
-        kResultOk
+        kResultFalse
     }
     unsafe fn checkSizeConstraint(&self, out: *mut ViewRect) -> tresult {
         let Some(out) = out.as_mut() else {
             return kInvalidArgument;
         };
-        *out = rect(out.bottom.saturating_sub(out.top).clamp(HEIGHT, 800));
+        *out = rect();
         kResultOk
     }
 }
@@ -689,17 +738,18 @@ impl IPlugViewTrait for PlugView {
 #[doc(hidden)]
 pub fn smoke() {
     use objc::class;
+    use std::cell::Cell;
 
     struct HostFrame {
-        height: Cell<i32>,
+        requests: Cell<usize>,
     }
     impl Class for HostFrame {
         type Interfaces = (IPlugFrame,);
     }
     impl IPlugFrameTrait for HostFrame {
-        unsafe fn resizeView(&self, view: *mut IPlugView, size: *mut ViewRect) -> tresult {
-            self.height.set((*size).bottom);
-            ComRef::from_raw(view).unwrap().onSize(size)
+        unsafe fn resizeView(&self, _: *mut IPlugView, _: *mut ViewRect) -> tresult {
+            self.requests.set(self.requests.get() + 1);
+            kResultFalse
         }
     }
 
@@ -722,6 +772,18 @@ pub fn smoke() {
         }
     }
 
+    unsafe fn key(window: id, child: id, text: &str, key_code: u16) {
+        use cocoa::foundation::NSString;
+        let characters = NSString::alloc(nil).init_str(text);
+        let window_number: isize = msg_send![window, windowNumber];
+        let event: id = msg_send![class!(NSEvent),
+            keyEventWithType: 10usize location: NSPoint::new(0., 0.) modifierFlags: 0usize
+            timestamp: 0f64 windowNumber: window_number context: nil characters: characters
+            charactersIgnoringModifiers: characters isARepeat: objc::runtime::NO keyCode: key_code];
+        let _: () = msg_send![child, keyDown: event];
+        let _: () = msg_send![characters, release];
+    }
+
     // Exercise the plugin editor in an AppKit run loop with a non-zero view offset.
     unsafe {
         let pool: id = msg_send![class!(NSAutoreleasePool), new];
@@ -740,16 +802,19 @@ pub fn smoke() {
         let state = Arc::new(EditorState::default());
         let view = ComPtr::from_raw(create(state.clone())).unwrap();
         let host = ComWrapper::new(HostFrame {
-            height: Cell::new(0),
+            requests: Cell::new(0),
         });
         let frame = host.to_com_ptr::<IPlugFrame>().unwrap();
         assert_eq!(view.setFrame(frame.as_ptr()), kResultOk);
-        let mut size = rect(0);
+        let mut size = rect();
+        assert_eq!(view.canResize(), kResultFalse);
         assert_eq!(view.getSize(&mut size), kResultOk);
         assert_eq!(size.bottom, HEIGHT);
         for _ in 0..2 {
             state.edit_sysex_mode(SysExMode::FixedSize);
             state.gates.lock().unwrap()[0].0[0] = -1;
+            state.gates.lock().unwrap()[0].0[1] = 60;
+            state.gates.lock().unwrap()[0].0[2] = 0;
             assert_eq!(view.attached(parent.cast(), c"NSView".as_ptr()), kResultOk);
             let views: id = msg_send![parent, subviews];
             let count: usize = msg_send![views, count];
@@ -760,35 +825,70 @@ pub fn smoke() {
             let opened = Instant::now();
             click(window, child, 93., 78.);
             run_events();
-            assert_eq!(host.height.get(), HEIGHT + 48);
             assert!(
                 opened.elapsed() < Duration::from_millis(350),
-                "channel picker took {:?}",
+                "channel dropdown took {:?}",
                 opened.elapsed()
             );
             let child_frame: NSRect = msg_send![child, frame];
-            assert_eq!(child_frame.size.height, f64::from(HEIGHT + 48));
-            click(window, child, 30., 341.);
+            assert_eq!(child_frame.size.height, f64::from(HEIGHT));
+            click(window, child, 93., 131.);
             assert_eq!(state.gates.lock().unwrap()[0].0[0], 0);
+            assert_eq!(state.gates.lock().unwrap()[2].0[0], -1);
             println!(
-                "Channel picker opened and accepted input in {:?}",
+                "Channel dropdown opened and accepted input in {:?}",
                 opened.elapsed()
             );
+            run_events();
             click(window, child, 185., 78.);
             run_events();
-            assert_eq!(host.height.get(), HEIGHT + 278);
+            key(window, child, "\u{f701}", 125);
+            key(window, child, "\r", 36);
+            assert_eq!(state.gates.lock().unwrap()[0].0[1], 61);
+            run_events();
+            click(window, child, 185., 78.);
+            run_events();
+            click(window, child, 29., 42.);
+            key(window, child, "\u{f701}", 125);
+            key(window, child, "\r", 36);
+            assert_eq!(state.gates.lock().unwrap()[0].0[1], 61);
+            click(window, child, 291., 78.);
+            run_events();
+            click(window, child, 291., 150.);
+            assert_eq!(state.gates.lock().unwrap()[0].0[2], 2);
+            run_events();
+            click(window, child, 492., 78.);
+            run_events();
+            key(window, child, "\u{f72b}", 119);
+            key(window, child, "\r", 36);
+            assert_eq!(state.gates.lock().unwrap()[0].0[4], 127);
+            run_events();
+            click(window, child, 93., 292.);
+            run_events();
+            click(window, child, 93., 173.);
+            assert_eq!(state.gates.lock().unwrap()[7].0[0], 0);
             click(window, child, 518., 24.);
             run_events();
-            assert!(host.height.get() < HEIGHT + 278);
-            click(window, child, 136., 322.);
+            click(window, child, 136., 57.);
             assert_eq!(state.sysex_mode(), SysExMode::Efficient);
-            click(window, child, 216., 322.);
+            for _ in 0..32 {
+                click(window, child, 518., 24.);
+            }
+            run_events();
+            click(window, child, 216., 57.);
             assert_eq!(state.sysex_mode(), SysExMode::FixedSize);
+            for _ in 0..8 {
+                click(window, child, 518., 24.);
+                run_events();
+                let frame: NSRect = msg_send![child, frame];
+                assert_eq!(frame.size.height, f64::from(HEIGHT));
+            }
             click(window, child, 518., 24.);
             run_events();
-            assert_eq!(host.height.get(), HEIGHT);
+            assert_eq!(host.requests.get(), 0);
+            assert_eq!(view.getSize(&mut size), kResultOk);
+            assert_eq!(size.bottom, HEIGHT);
             assert_eq!(view.removed(), kResultOk);
-            assert_eq!(view.onSize(&mut rect(HEIGHT)), kResultOk);
             let views: id = msg_send![parent, subviews];
             let count: usize = msg_send![views, count];
             assert_eq!(count, 0);
@@ -801,5 +901,5 @@ pub fn smoke() {
         let _: () = msg_send![window, release];
         let _: () = msg_send![pool, drain];
     }
-    println!("GPUI editor attached, resized, edited, detached, and reopened successfully");
+    println!("GPUI dropdowns and rapid Settings clicks kept the editor at a fixed size");
 }
