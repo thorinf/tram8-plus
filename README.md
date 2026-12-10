@@ -1,6 +1,8 @@
 # tram8+
 
-Custom firmware for the [TRAM8](https://github.com/kay-lpzw/TRAM8) MIDI-to-CV module. Adds multiple operating modes, MIDI learn, and a packed SysEx protocol for direct DAW control. Also includes an optional VST3 plugin for bridging a DAW to the hardware.
+Custom firmware for the [TRAM8](https://github.com/kay-lpzw/TRAM8) MIDI-to-CV module. Adds multiple
+operating modes, MIDI learn, and a packed SysEx protocol for direct DAW control. Also includes an
+optional VST3 plugin for bridging a DAW to the hardware.
 
 ## Firmware Modes
 
@@ -14,21 +16,26 @@ Each gate can be independently configured with a MIDI channel and note filter.
 
 ### Install
 
-Download `tram8-firmware.syx` from the [latest release](../../releases/latest), put the module in SysEx mode, and send the file with any MIDI SysEx tool.
+Download `tram8-firmware.syx` from the [latest release](../../releases/latest), put the module in
+SysEx mode, and send the file with any MIDI SysEx tool.
 
 ## VST3 Plugin
 
-Optional companion plugin that receives MIDI in the DAW and sends packed SysEx to the hardware via CoreMIDI. Per-gate configuration of channel, note, and DAC mode (velocity, pitch, CC, off).
+Optional companion plugin that receives MIDI in the DAW and sends packed SysEx to the hardware via
+CoreMIDI. Per-gate configuration of channel, note, and DAC mode (velocity, pitch, CC, off).
 
 <p align="center">
   <img src="assets/vst-ui.png" alt="tram8+ VST UI" width="560">
 </p>
 
-Open **Settings** to choose a **MIDI output** and a **SysEx update** mode. **Fixed size** is the default for consistent update timing. Choose **Efficient** to send shorter messages when possible. Use firmware v1.1.0 or later.
+Open **Settings** to choose a **MIDI output** and a **SysEx update** mode. **Fixed size** is the
+default for consistent update timing. Choose **Efficient** to send shorter messages when possible.
+Use firmware v1.1.0 or later.
 
 ### Install
 
-Download `tram8-bridge-macos.zip` from the [latest release](../../releases/latest), unzip, and copy `tram8-bridge.vst3` to `~/Library/Audio/Plug-Ins/VST3/`. Then remove the quarantine flag:
+Download `tram8-bridge-macos.zip` from the [latest release](../../releases/latest), unzip, and copy
+`tram8-bridge.vst3` to `~/Library/Audio/Plug-Ins/VST3/`. Then remove the quarantine flag:
 
 ```sh
 xattr -cr ~/Library/Audio/Plug-Ins/VST3/tram8-bridge.vst3

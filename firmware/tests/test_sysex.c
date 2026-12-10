@@ -50,8 +50,25 @@ static void test_coarse_roundtrip(void) {
 
 static void test_full_roundtrip(void) {
   uint8_t buf[TRAM8_LEN_FULL];
-  const uint8_t expected[] = {
-      0xF0, 0x7D, 0x11, 0x25, 0x00, 0x7F, 0x09, 0x22, 0x3C, 0x55, 0x00, 0x40, 0x60, 0x1F, 0x6C, 0x44, 0x07, 0x20, 0xF7};
+  const uint8_t expected[] = {0xF0,
+                              0x7D,
+                              0x11,
+                              0x25,
+                              0x00,
+                              0x7F,
+                              0x09,
+                              0x22,
+                              0x3C,
+                              0x55,
+                              0x00,
+                              0x40,
+                              0x60,
+                              0x1F,
+                              0x6C,
+                              0x44,
+                              0x07,
+                              0x20,
+                              0xF7};
   uint16_t dac_in[8] = {0x000, 0xFFF, 0x123, 0x456, 0x789, 0xABC, 0x001, 0x800};
 
   uint8_t len = tram8_pack(buf, 0xA5, dac_in, TRAM8_FORM_FULL);
