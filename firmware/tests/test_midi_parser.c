@@ -26,7 +26,8 @@ MidiMsgVector process_bytes(const uint8_t* bytes, uint8_t byte_count) {
   return result;
 }
 
-static void assert_msg_equals(const MidiMsg* expected, const MidiMsg* actual, const char* test_name) {
+static void
+assert_msg_equals(const MidiMsg* expected, const MidiMsg* actual, const char* test_name) {
   assert(actual->status == expected->status);
   assert(actual->d1 == expected->d1);
   assert(actual->d2 == expected->d2);

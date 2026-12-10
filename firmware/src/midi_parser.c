@@ -3,7 +3,9 @@
 
 static inline uint8_t data_need(uint8_t s) {
   uint8_t hi = s & 0xF0;
-  return (hi == 0xC0 || hi == 0xD0) ? 1 : 2; // Program Change and Pressure Value only 1 data byte, else 2
+  return (hi == 0xC0 || hi == 0xD0)
+             ? 1
+             : 2; // Program Change and Pressure Value only 1 data byte, else 2
 }
 
 void midi_parser_init(MidiParser* p) {

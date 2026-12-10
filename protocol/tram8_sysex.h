@@ -55,7 +55,8 @@ extern "C" {
 
 typedef enum { TRAM8_FORM_GATES, TRAM8_FORM_COARSE, TRAM8_FORM_FULL } tram8_form_t;
 
-static inline uint8_t tram8_pack(uint8_t* buf, uint8_t gate_mask, const uint16_t dac[8], tram8_form_t form) {
+static inline uint8_t
+tram8_pack(uint8_t* buf, uint8_t gate_mask, const uint16_t dac[8], tram8_form_t form) {
   buf[0] = TRAM8_SYSEX_START;
   buf[1] = TRAM8_MANUFACTURER_ID;
   buf[2] = form == TRAM8_FORM_FULL ? TRAM8_CMD_STATE_FULL : TRAM8_CMD_STATE;
@@ -129,8 +130,8 @@ static inline uint8_t tram8_pack_dac_full_target(uint8_t* buf, uint8_t channel, 
   return TRAM8_LEN_DAC_FULL_TARGET;
 }
 
-static inline int
-tram8_parse(const uint8_t* buf, uint8_t len, uint8_t* gate_mask, uint16_t dac[8], tram8_form_t* form) {
+static inline int tram8_parse(
+    const uint8_t* buf, uint8_t len, uint8_t* gate_mask, uint16_t dac[8], tram8_form_t* form) {
   if (len < TRAM8_LEN_GATES)
     return -1;
   if (buf[0] != TRAM8_SYSEX_START)

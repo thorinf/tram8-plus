@@ -18,10 +18,15 @@ vst3 = "0.3.0"
 gpui = { path = "build/vendor/gpui-0.2.2" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
 cocoa = { version = "0.26", optional = true }
 objc = { version = "0.2", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies.gpui]
+version = "=0.2.2"
+default-features = false
+features = ["font-kit", "runtime_shaders"]
+optional = true
 
 [[bin]]
 name = "tram8-preview"

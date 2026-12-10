@@ -767,7 +767,8 @@ pub fn smoke() {
         for (kind, selector) in [(1usize, sel!(mouseDown:)), (2, sel!(mouseUp:))] {
             let event: id = msg_send![class!(NSEvent),
                 mouseEventWithType: kind location: position modifierFlags: 0usize timestamp: 0f64
-                windowNumber: window_number context: nil eventNumber: 0isize clickCount: 1isize pressure: 1f32];
+                windowNumber: window_number context: nil eventNumber: 0isize
+                clickCount: 1isize pressure: 1f32];
             let _: () = msg_send![child, performSelector: selector withObject: event];
         }
     }
@@ -790,12 +791,14 @@ pub fn smoke() {
         let app: id = msg_send![class!(NSApplication), sharedApplication];
         let _: () = msg_send![app, finishLaunching];
         let window: id = msg_send![class!(NSWindow), alloc];
-        let window: id = msg_send![window, initWithContentRect: NSRect::new(NSPoint::new(100., 100.), NSSize::new(640., 680.))
+        let bounds = NSRect::new(NSPoint::new(100., 100.), NSSize::new(640., 680.));
+        let window: id = msg_send![window, initWithContentRect: bounds
             styleMask: 1usize backing: 2usize defer: objc::runtime::NO];
         let _: () = msg_send![window, setReleasedWhenClosed: objc::runtime::NO];
         let content: id = msg_send![window, contentView];
         let parent: id = msg_send![class!(NSView), alloc];
-        let parent: id = msg_send![parent, initWithFrame: NSRect::new(NSPoint::new(25., 19.), NSSize::new(560., 640.))];
+        let frame = NSRect::new(NSPoint::new(25., 19.), NSSize::new(560., 640.));
+        let parent: id = msg_send![parent, initWithFrame: frame];
         let _: () = msg_send![content, addSubview: parent];
         let _: () = msg_send![window, makeKeyAndOrderFront: nil];
         let before: id = msg_send![app, delegate];

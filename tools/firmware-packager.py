@@ -37,7 +37,9 @@ def package_firmware(hex_path: Path, output_dir: Path = None, verbose: bool = Fa
 
     first_overrun = next((addr for addr in defined_addresses if addr >= BOOTLOADER_START), None)
     if first_overrun is not None:
-        raise ValueError(f"Firmware exceeds bootloader boundary: 0x{first_overrun:X} >= 0x{BOOTLOADER_START:X}")
+        raise ValueError(
+            f"Firmware exceeds bootloader boundary: 0x{first_overrun:X} >= 0x{BOOTLOADER_START:X}"
+        )
 
     last_addr = max(defined_addresses)
 
@@ -69,7 +71,10 @@ def package_firmware(hex_path: Path, output_dir: Path = None, verbose: bool = Fa
     timing_padding = b"\x00" * 451
 
     # newline="" keeps CRLF pairs intact when feeding the SysEx payload
-    with open(linear_path, encoding="ascii", newline="") as hex_file, open(sysex_path, "wb") as sysex_file:
+    with (
+        open(linear_path, encoding="ascii", newline="") as hex_file,
+        open(sysex_path, "wb") as sysex_file,
+    ):
         sysex_file.write(sysex_start + firmware_id + version_byte)
 
         for page in range(num_pages):
@@ -89,7 +94,9 @@ def package_firmware(hex_path: Path, output_dir: Path = None, verbose: bool = Fa
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("hex_file", type=Path, help="Input Intel HEX firmware file")
-    parser.add_argument("-o", "--output-dir", type=Path, help="Output directory (default: same as input)")
+    parser.add_argument(
+        "-o", "--output-dir", type=Path, help="Output directory (default: same as input)"
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose output")
 
     args = parser.parse_args()

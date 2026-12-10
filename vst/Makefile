@@ -15,7 +15,9 @@ all: check-version $(GPUI)/.patched
 
 check-version:
 	@version=$$(tr -d '[:space:]' < ../VERSION); \
-	cargo_version=$$(awk '/^\[package\]$$/{package=1; next} /^\[/{package=0} package && /^version[[:space:]]*=/{split($$0, parts, "\""); print parts[2]; exit}' Cargo.toml); \
+	cargo_version=$$(awk -F '"' \
+		'/^\[package\]$$/{package=1; next} /^\[/{package=0} \
+		package && /^version[[:space:]]*=/{print $$2; exit}' Cargo.toml); \
 	if [ "$$version" != "$$cargo_version" ]; then \
 		echo "Cargo.toml version ($$cargo_version) must match VERSION ($$version)" >&2; \
 		exit 1; \
@@ -23,8 +25,10 @@ check-version:
 
 $(GPUI)/.patched: gpui-appkit.patch Makefile
 	mkdir -p build/vendor
-	curl -fsSL https://static.crates.io/crates/gpui/gpui-$(GPUI_VERSION).crate -o build/vendor/gpui.crate
-	printf '%s  %s\n' 979b45cfa6ec723b6f42330915a1b3769b930d02b2d505f9697f8ca602bee707 build/vendor/gpui.crate | shasum -a 256 -c -
+	curl -fsSL https://static.crates.io/crates/gpui/gpui-$(GPUI_VERSION).crate \
+		-o build/vendor/gpui.crate
+	printf '%s  %s\n' 979b45cfa6ec723b6f42330915a1b3769b930d02b2d505f9697f8ca602bee707 \
+		build/vendor/gpui.crate | shasum -a 256 -c -
 	tar -xf build/vendor/gpui.crate -C build/vendor
 	cd $(GPUI) && patch -p1 < ../../../gpui-appkit.patch
 	touch $@

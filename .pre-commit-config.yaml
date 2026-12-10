@@ -39,7 +39,10 @@ repos:
       - id: no-hardcoded-paths
         name: no hardcoded paths
         language: pygrep
-        entry: '(?i)(/home/(?!runner[/\\])\w+|/Users/(?!runner[/\\])\w+|[A-Z]:[/\\]{1,2}Users[/\\]{1,2}(?!runner[/\\]|Public[/\\])\w+)'
+        entry: >-
+          (?ix)(/home/(?!runner[/\\])\w+
+          |/Users/(?!runner[/\\])\w+
+          |[A-Z]:[/\\]{1,2}Users[/\\]{1,2}(?!runner[/\\]|Public[/\\])\w+)
         types: [text]
         exclude: '(\.pre-commit-config\.yaml|\.md)$'
 

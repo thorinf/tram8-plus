@@ -8,7 +8,8 @@
 ## 1.2.0
 
 - Rewrites the macOS VST3 bridge in Rust with a native GPUI editor.
-- Preserves existing project settings, including MIDI mappings and the Fixed size and Efficient SysEx modes.
+- Preserves existing project settings, including MIDI mappings and the Fixed size and Efficient
+  SysEx modes.
 - Continues to work with firmware v1.1.0 and later.
 
 ## 1.1.1
@@ -20,16 +21,22 @@
 
 ### Firmware and SysEx
 
-- Packs all eight gates and eight 12-bit DAC values into a 19-byte full-state frame, saving one MIDI byte (0.32 ms) per full update.
-- Accepts the older 20-byte full-state frames. Install the new firmware before updating the VST3 bridge.
-- Makes MIDI learn cancellation restore the saved note mapping and allows entering note learn from SysEx mode.
+- Packs all eight gates and eight 12-bit DAC values into a 19-byte full-state frame, saving one MIDI
+  byte (0.32 ms) per full update.
+- Accepts the older 20-byte full-state frames. Install the new firmware before updating the VST3
+  bridge.
+- Makes MIDI learn cancellation restore the saved note mapping and allows entering note learn from
+  SysEx mode.
 - Validates saved note mappings and rejects unsupported SysEx frame lengths.
 
 ### VST3 Bridge
 
-- Keeps short gate pulses active for one audio block and respects DAC MIDI channel filters in CC mode.
-- Applies MIDI port changes on the processing thread and preserves the selected output when reopening the editor.
-- Keeps editor controls synchronized with host parameters and saves plugin state in a versioned format.
+- Keeps short gate pulses active for one audio block and respects DAC MIDI channel filters in CC
+  mode.
+- Applies MIDI port changes on the processing thread and preserves the selected output when
+  reopening the editor.
+- Keeps editor controls synchronized with host parameters and saves plugin state in a versioned
+  format.
 
 ## 1.0.0 - 2026-05-17
 
@@ -40,7 +47,8 @@ Initial public release of tram8+.
 - Adds custom firmware for the TRAM8 MIDI-to-CV module.
 - Supports 8 gate outputs with independent MIDI note mappings.
 - Provides velocity mode, where each DAC follows the velocity of the active note for its gate.
-- Provides CC mode, where gates follow mapped notes while DACs track a fixed MIDI CC bank: CC 69-76 map to DAC 0-7.
+- Provides CC mode, where gates follow mapped notes while DACs track a fixed MIDI CC bank: CC 69-76
+  map to DAC 0-7.
 - Provides SysEx mode for direct DAW control of all gates and DAC outputs.
 - Supports MIDI learn for assigning notes to gates from the hardware.
 - Tracks held notes per gate so overlapping mapped notes release back to the previous held note.
