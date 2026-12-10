@@ -20,9 +20,12 @@ struct PacketList([u8; 512]);
 #[link(name = "CoreMIDI", kind = "framework")]
 extern "C" {
     static kMIDIPropertyName: CfString;
+    static kMIDIPropertyOffline: CfString;
+    static kMIDIPropertyUniqueID: CfString;
     fn MIDIGetNumberOfDestinations() -> usize;
     fn MIDIGetDestination(index: usize) -> u32;
     fn MIDIObjectGetStringProperty(endpoint: u32, key: CfString, name: *mut CfString) -> i32;
+    fn MIDIObjectGetIntegerProperty(endpoint: u32, key: CfString, value: *mut i32) -> i32;
     fn MIDIClientCreate(
         name: CfString,
         callback: *const c_void,
@@ -46,18 +49,55 @@ extern "C" {
 
 const UTF8: u32 = 0x08000100;
 
-pub fn first_destination() -> u32 {
-    unsafe { MIDIGetDestination(0) }
+pub fn destination_id(endpoint: u32) -> Option<i32> {
+    if endpoint == 0 {
+        return Some(0);
+    }
+    let mut id = 0;
+    let status = unsafe { MIDIObjectGetIntegerProperty(endpoint, kMIDIPropertyUniqueID, &mut id) };
+    (status == 0 && id != 0).then_some(id)
+}
+
+fn online_destinations() -> impl Iterator<Item = u32> {
+    (0..unsafe { MIDIGetNumberOfDestinations() }).filter_map(|index| unsafe {
+        let endpoint = MIDIGetDestination(index);
+        let mut offline = 0;
+        if endpoint == 0 {
+            return None;
+        }
+        let status = MIDIObjectGetIntegerProperty(endpoint, kMIDIPropertyOffline, &mut offline);
+        (status != 0 || offline == 0).then_some(endpoint)
+    })
+}
+
+pub fn resolve_destination(preferred: Option<i32>) -> u32 {
+    resolve_output(preferred, online_destinations(), destination_id)
+}
+
+fn resolve_output(
+    preferred: Option<i32>,
+    mut endpoints: impl Iterator<Item = u32>,
+    id_for: impl Fn(u32) -> Option<i32>,
+) -> u32 {
+    if preferred == Some(0) {
+        return 0;
+    }
+    let Some(first) = endpoints.next() else {
+        return 0;
+    };
+    match preferred {
+        Some(id) if id_for(first) != Some(id) => endpoints
+            .find(|&endpoint| id_for(endpoint) == Some(id))
+            .unwrap_or(first),
+        _ => first,
+    }
 }
 
 pub fn destinations() -> Vec<(u32, String)> {
     unsafe {
-        (0..MIDIGetNumberOfDestinations())
-            .filter_map(|index| {
-                let endpoint = MIDIGetDestination(index);
-                if endpoint == 0 {
-                    return None;
-                }
+        online_destinations()
+            .enumerate()
+            .map(|(index, endpoint)| {
                 let mut name = ptr::null();
                 let mut buffer = [0; 256];
                 let ok = MIDIObjectGetStringProperty(endpoint, kMIDIPropertyName, &mut name) == 0
@@ -68,15 +108,15 @@ pub fn destinations() -> Vec<(u32, String)> {
                             != 0;
                     CFRelease(name);
                     if copied {
-                        return Some((
+                        return (
                             endpoint,
                             CStr::from_ptr(buffer.as_ptr())
                                 .to_string_lossy()
                                 .into_owned(),
-                        ));
+                        );
                     }
                 }
-                Some((endpoint, format!("Port {}", index + 1)))
+                (endpoint, format!("Port {}", index + 1))
             })
             .collect()
     }
@@ -135,6 +175,22 @@ mod tests {
     use std::sync::mpsc::{self, Sender};
     use std::time::Duration;
 
+    #[test]
+    fn resolves_remembered_output_or_falls_back() {
+        let available = || [20, 10].into_iter();
+        let id_for = |endpoint| match endpoint {
+            10 => Some(-1234),
+            20 => Some(5678),
+            _ => None,
+        };
+        assert_eq!(resolve_output(Some(-1234), available(), id_for), 10);
+        assert_eq!(resolve_output(Some(5678), available(), id_for), 20);
+        assert_eq!(resolve_output(Some(9999), available(), id_for), 20);
+        assert_eq!(resolve_output(None, available(), id_for), 20);
+        assert_eq!(resolve_output(Some(0), available(), id_for), 0);
+        assert_eq!(resolve_output(Some(9999), std::iter::empty(), id_for), 0);
+    }
+
     extern "C" {
         fn MIDIDestinationCreate(
             client: u32,
@@ -184,10 +240,13 @@ mod tests {
             );
             CFRelease(name);
             assert_eq!(status, 0);
+            let id = destination_id(endpoint).expect("CoreMIDI destination ID");
+            assert_eq!(resolve_destination(Some(id)), endpoint);
             let bytes = [0xf0, 0x7d, 0x27, 0xf7];
             let sent = output.send(endpoint, &bytes);
             let received = rx.recv_timeout(Duration::from_secs(2));
             MIDIEndpointDispose(endpoint);
+            assert_eq!(resolve_destination(Some(id)), resolve_destination(None));
             assert!(sent);
             assert_eq!(received.unwrap(), bytes);
         }

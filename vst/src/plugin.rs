@@ -35,7 +35,7 @@ unsafe fn matches(id: FIDString, value: &CStr) -> bool {
     !id.is_null() && CStr::from_ptr(id) == value
 }
 
-unsafe fn read_state(state: *mut IBStream) -> Option<([Gate; GATES], SysExMode)> {
+unsafe fn read_state(state: *mut IBStream) -> Option<ProjectState> {
     let stream = ComRef::from_raw(state)?;
     let mut size = 0;
     let mut start = 0;
@@ -81,11 +81,11 @@ unsafe fn read_state(state: *mut IBStream) -> Option<([Gate; GATES], SysExMode)>
     decode(&bytes[..len])
 }
 
-unsafe fn write_state(state: *mut IBStream, gates: [Gate; GATES], mode: SysExMode) -> tresult {
+unsafe fn write_state(state: *mut IBStream, project: ProjectState) -> tresult {
     let Some(stream) = ComRef::from_raw(state) else {
         return kInvalidArgument;
     };
-    let (mut bytes, len) = encode(gates, mode);
+    let (mut bytes, len) = encode(project);
     for word in bytes[..len].as_chunks_mut::<4>().0 {
         let mut written = 0;
         if stream.write(word.as_mut_ptr().cast(), 4, &mut written) != kResultOk || written != 4 {
@@ -164,15 +164,20 @@ unsafe fn attribute(message: &ComRef<IMessage>, name: &CStr) -> Option<i64> {
 struct Processing {
     engine: Engine,
     midi: Option<MidiOutput>,
-    endpoint: u32,
+    destination: u32,
+    preferred_output: Option<i32>,
 }
 
 impl Processing {
-    fn send(&mut self, endpoint: u32) -> bool {
-        if self.endpoint != endpoint {
-            self.endpoint = endpoint;
+    fn set_destination(&mut self, endpoint: u32) {
+        if self.destination != endpoint {
+            self.destination = endpoint;
             self.engine.resync();
         }
+    }
+
+    fn send(&mut self) -> bool {
+        let endpoint = self.destination;
         let Some(midi) = self.midi.as_ref().filter(|_| endpoint != 0) else {
             return false;
         };
@@ -190,7 +195,6 @@ impl Processing {
 #[derive(Default)]
 struct Processor {
     processing: Mutex<Processing>,
-    destination: AtomicU32,
     connection: Connection,
 }
 
@@ -212,10 +216,10 @@ impl IProcessContextRequirementsTrait for Processor {
 impl IPluginBaseTrait for Processor {
     unsafe fn initialize(&self, host: *mut FUnknown) -> tresult {
         self.connection.initialize(host);
-        self.destination.store(midi::first_destination(), Relaxed);
         let mut processing = self.processing.lock().unwrap();
         processing.midi = MidiOutput::open();
-        processing.send(self.destination.load(Relaxed));
+        let endpoint = midi::resolve_destination(processing.preferred_output);
+        processing.set_destination(endpoint);
         kResultOk
     }
     unsafe fn terminate(&self) -> tresult {
@@ -239,16 +243,18 @@ impl IConnectionPointTrait for Processor {
         let id = msg.getMessageID();
         if matches(id, c"SetMIDIPort") {
             if let Some(ep) = attribute(&msg, c"endpoint").and_then(|ep| u32::try_from(ep).ok()) {
-                self.destination.store(ep, Relaxed);
+                if let Some(id) = midi::destination_id(ep) {
+                    let mut processing = self.processing.lock().unwrap();
+                    processing.preferred_output = Some(id);
+                    processing.set_destination(ep);
+                }
             }
         } else if !matches(id, c"GetMIDIPort") {
             return kResultFalse;
         }
-        self.connection.send(
-            c"MIDIPort",
-            c"endpoint",
-            i64::from(self.destination.load(Relaxed)),
-        );
+        let endpoint = self.processing.lock().unwrap().destination;
+        self.connection
+            .send(c"MIDIPort", c"endpoint", i64::from(endpoint));
         kResultOk
     }
 }
@@ -321,25 +327,32 @@ impl IComponentTrait for Processor {
         } else {
             processing.engine.resync();
         }
-        processing.send(self.destination.load(Relaxed));
+        processing.send();
         kResultOk
     }
     unsafe fn setState(&self, stream: *mut IBStream) -> tresult {
-        let Some((gates, mode)) = read_state(stream) else {
+        let Some(project) = read_state(stream) else {
             return kResultFalse;
         };
+        let endpoint = midi::resolve_destination(project.midi_output);
         let mut processing = self.processing.lock().unwrap();
-        processing.engine.gates = gates;
-        processing.engine.sysex_mode = mode;
+        processing.engine.gates = project.gates;
+        processing.engine.sysex_mode = project.mode;
+        processing.preferred_output = project.midi_output;
+        processing.set_destination(endpoint);
         processing.engine.reset_runtime();
         kResultOk
     }
     unsafe fn getState(&self, stream: *mut IBStream) -> tresult {
-        let (gates, mode) = {
+        let project = {
             let processing = self.processing.lock().unwrap();
-            (processing.engine.gates, processing.engine.sysex_mode)
+            ProjectState {
+                gates: processing.engine.gates,
+                mode: processing.engine.sysex_mode,
+                midi_output: processing.preferred_output,
+            }
         };
-        write_state(stream, gates, mode)
+        write_state(stream, project)
     }
 }
 
@@ -450,7 +463,7 @@ impl IAudioProcessorTrait for Processor {
                 }
             }
         }
-        let output = processing.send(self.destination.load(Relaxed));
+        let output = processing.send();
         drop(processing);
         let activity = u8::from(input) | (u8::from(output) << 1);
         if activity != 0 {
@@ -525,6 +538,10 @@ impl EditorState {
         self.endpoint.store(endpoint, Relaxed);
         self.connection
             .send(c"SetMIDIPort", c"endpoint", i64::from(endpoint));
+        let handler = self.handler.lock().unwrap().clone();
+        if let Some(handler) = handler.and_then(|host| host.cast::<IComponentHandler2>()) {
+            unsafe { handler.setDirty(1) };
+        }
     }
     #[cfg(feature = "editor")]
     pub fn query_port(&self) {
@@ -605,11 +622,14 @@ fn hidden(id: ParamID) -> bool {
 
 impl IEditControllerTrait for Controller {
     unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
-        let Some((gates, mode)) = read_state(state) else {
+        let Some(project) = read_state(state) else {
             return kResultFalse;
         };
-        *self.0.gates.lock().unwrap() = gates;
-        self.0.set_sysex_mode(mode);
+        *self.0.gates.lock().unwrap() = project.gates;
+        self.0.set_sysex_mode(project.mode);
+        self.0
+            .endpoint
+            .store(midi::resolve_destination(project.midi_output), Relaxed);
         kResultOk
     }
     unsafe fn setState(&self, _: *mut IBStream) -> tresult {
