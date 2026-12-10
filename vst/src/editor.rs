@@ -28,7 +28,15 @@ const TEXT: u32 = 0xb3b3b3;
 const MUTED: u32 = 0x88888d;
 const ORANGE: u32 = 0xe6802e;
 const MODE_COLORS: [u32; 4] = [0x64c67b, 0x77b4e8, 0xe1b478, MUTED];
-const COLUMNS: [&str; 6] = ["#", "Ch", "Note", "DAC", "DAC Ch", "DAC Val"];
+const COLUMNS: [&str; 6] = ["#", "Ch", "Note", "DAC", "DAC Ch", "DAC Control"];
+
+fn cell_label(field: usize, value: i32) -> String {
+    if field == 4 {
+        format!("CC {value}")
+    } else {
+        engine::label(field, value)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
@@ -235,7 +243,7 @@ impl Editor {
                     .dropdown
                     .as_ref()
                     .filter(|menu| (menu.gate, menu.field) == (gate, field));
-                tile(engine::label(field, value), CELL, color)
+                tile(cell_label(field, value), CELL, color)
                     .id(("cell", gate * 5 + column))
                     .relative()
                     .w(px(CELL_WIDTH))
@@ -308,7 +316,7 @@ impl Editor {
                                     color
                                 };
                                 tile(
-                                    engine::label(field, value),
+                                    cell_label(field, value),
                                     if active {
                                         ORANGE
                                     } else if index == cursor {
