@@ -16,7 +16,7 @@ static inline uint8_t max5825_command(uint8_t cmd, uint16_t value) {
          twi_write((uint8_t)(value << 4)) == TW_MT_DATA_ACK;
 }
 
-static void max5825_send(uint8_t cmd, uint16_t value) {
+static inline void max5825_send(uint8_t cmd, uint16_t value) {
   if (twi_start(MAX5825_ADDR))
     max5825_command(cmd, value);
   twi_stop();

@@ -19,7 +19,7 @@ static inline void twi_init(void) {
 }
 
 // A stuck bus must not block MIDI reception indefinitely.
-static uint8_t twi_transfer(uint8_t flags) {
+static inline uint8_t twi_transfer(uint8_t flags) {
   TWCR = (1 << TWINT) | (1 << TWEN) | flags;
   uint8_t timeout = 255;
   while (!(TWCR & (1 << TWINT))) {

@@ -174,8 +174,9 @@ static void handle_sysex(const uint8_t* buf, uint8_t len, uint8_t staged) {
   uint8_t gate_mask;
   tram8_form_t form;
 
-  if (len >= TRAM8_LEN_GATE_TARGET && buf[0] == TRAM8_SYSEX_START &&
-      buf[1] == TRAM8_MANUFACTURER_ID && buf[len - 1] == TRAM8_SYSEX_END) {
+  if (len >= TRAM8_LEN_GATE_TARGET && len <= TRAM8_LEN_DAC_FULL_TARGET &&
+      buf[0] == TRAM8_SYSEX_START && buf[1] == TRAM8_MANUFACTURER_ID &&
+      buf[len - 1] == TRAM8_SYSEX_END) {
     uint8_t cmd = buf[2];
     if (cmd >= TRAM8_CMD_GATE_SET_BASE && cmd < TRAM8_CMD_GATE_SET_BASE + TRAM8_NUM_GATES &&
         len == TRAM8_LEN_GATE_TARGET) {
