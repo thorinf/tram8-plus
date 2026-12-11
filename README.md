@@ -33,7 +33,8 @@ Open **Settings** to choose a **MIDI output** and a **SysEx update** mode. **Fix
 default for consistent update timing. Choose **Efficient** to send shorter messages when possible.
 The bridge paces updates for standard MIDI. During fast automation it keeps the latest DAC values
 and buffers up to four pending gate changes. Faster bursts can lose intermediate gate transitions.
-Use firmware v1.1.0 or later and select **SysEx** on the module (fourth menu position).
+Use v1.1.0 or later of both the plugin and firmware for 19-byte full updates.
+Select **SysEx** on the module (fourth menu position).
 
 For builds with **DAC Control**, enable **MPE Mode** on the plugin in Ableton Live.
 With Live's lower zone,

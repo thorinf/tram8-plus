@@ -82,7 +82,7 @@ void gate_set(uint8_t gate_index, uint8_t state) {
   }
 }
 
-void gate_set_mask(uint8_t mask) {
+inline void gate_set_mask(uint8_t mask) {
   uint8_t hw_mask = gate_active_high ? mask : (uint8_t)~mask;
 
   if (hw_mask & 0x01) {

@@ -17,7 +17,6 @@ extern "C" {
  *   F0 7D 10 GL GH F7                     gates only (6 bytes)
  *   F0 7D 10 GL GH D0..D7 F7              coarse DACs (14 bytes)
  *   F0 7D 11 GL D0..D7 L0..L5 F7          full DACs (19 bytes)
- *   F0 7D 10 GL GH D0..D7 L0..L5 F7       legacy full DACs (20 bytes, receive only)
  *
  * D0..D7 carry the top seven bits of each 12-bit DAC value. L0..L5 carry
  * the low five bits of each value packed LSB-first. In the 19-byte frame,
@@ -50,8 +49,9 @@ extern "C" {
 #define TRAM8_LEN_GATES 6
 #define TRAM8_LEN_COARSE 14
 #define TRAM8_LEN_FULL 19
-#define TRAM8_LEN_LEGACY_FULL 20
 #define TRAM8_HEADER_LEN 3
+#define TRAM8_FULL_DAC_OFFSET (TRAM8_HEADER_LEN + 1)
+#define TRAM8_COARSE_DAC_OFFSET (TRAM8_HEADER_LEN + 2)
 
 typedef enum { TRAM8_FORM_GATES, TRAM8_FORM_COARSE, TRAM8_FORM_FULL } tram8_form_t;
 
@@ -130,8 +130,37 @@ static inline uint8_t tram8_pack_dac_full_target(uint8_t* buf, uint8_t channel, 
   return TRAM8_LEN_DAC_FULL_TARGET;
 }
 
-static inline int tram8_parse(
-    const uint8_t* buf, uint8_t len, uint8_t* gate_mask, uint16_t dac[8], tram8_form_t* form) {
+typedef struct {
+  uint16_t acc;
+  uint8_t bits;
+  uint8_t channel;
+} tram8_dac_decoder_t;
+
+// One incoming byte completes at most two channels.
+static inline void
+tram8_decode_byte(tram8_dac_decoder_t* decoder, const uint8_t* buf, uint8_t pos, uint16_t* values) {
+  if (pos < TRAM8_COARSE_DAC_OFFSET || buf[1] != TRAM8_MANUFACTURER_ID)
+    return;
+  if (buf[2] == TRAM8_CMD_STATE && pos < TRAM8_LEN_COARSE - 1) {
+    *values = (uint16_t)(buf[pos] & 0x7F) << 5;
+    decoder->channel++;
+    return;
+  }
+  if (buf[2] != TRAM8_CMD_STATE_FULL || pos < TRAM8_FULL_DAC_OFFSET + TRAM8_NUM_GATES)
+    return;
+
+  decoder->acc |= (uint16_t)(buf[pos] & 0x7F) << decoder->bits;
+  decoder->bits += 7;
+  while (decoder->bits >= 5 && decoder->channel < TRAM8_NUM_GATES) {
+    uint8_t i = decoder->channel++;
+    *values++ = ((uint16_t)(buf[TRAM8_FULL_DAC_OFFSET + i] & 0x7F) << 5) | (decoder->acc & 0x1F);
+    decoder->acc >>= 5;
+    decoder->bits -= 5;
+  }
+}
+
+static inline int
+tram8_parse_header(const uint8_t* buf, uint8_t len, uint8_t* gate_mask, tram8_form_t* form) {
   if (len < TRAM8_LEN_GATES)
     return -1;
   if (buf[0] != TRAM8_SYSEX_START)
@@ -142,8 +171,7 @@ static inline int tram8_parse(
   if (packed_full) {
     if (len != TRAM8_LEN_FULL || (buf[TRAM8_LEN_FULL - 2] & 0x40))
       return -1;
-  } else if (buf[2] != TRAM8_CMD_STATE ||
-             (len != TRAM8_LEN_GATES && len != TRAM8_LEN_COARSE && len != TRAM8_LEN_LEGACY_FULL)) {
+  } else if (buf[2] != TRAM8_CMD_STATE || (len != TRAM8_LEN_GATES && len != TRAM8_LEN_COARSE)) {
     return -1;
   }
   if (buf[len - 1] != TRAM8_SYSEX_END)
@@ -152,34 +180,20 @@ static inline int tram8_parse(
   const uint8_t gate_hi = packed_full ? ((buf[TRAM8_LEN_FULL - 2] >> 5) & 1) : (buf[4] & 1);
   *gate_mask = (buf[3] & 0x7F) | (gate_hi << 7);
 
-  if (len == TRAM8_LEN_GATES) {
-    *form = TRAM8_FORM_GATES;
-    return 0;
-  }
+  *form = len == TRAM8_LEN_GATES    ? TRAM8_FORM_GATES
+          : len == TRAM8_LEN_COARSE ? TRAM8_FORM_COARSE
+                                    : TRAM8_FORM_FULL;
+  return 0;
+}
 
-  uint8_t pos = packed_full ? 4 : 5;
-  for (uint8_t i = 0; i < TRAM8_NUM_GATES; i++)
-    dac[i] = (uint16_t)(buf[pos++] & 0x7F) << 5;
+static inline int tram8_parse(
+    const uint8_t* buf, uint8_t len, uint8_t* gate_mask, uint16_t dac[8], tram8_form_t* form) {
+  if (tram8_parse_header(buf, len, gate_mask, form) != 0)
+    return -1;
 
-  if (len == TRAM8_LEN_COARSE) {
-    *form = TRAM8_FORM_COARSE;
-    return 0;
-  }
-
-  uint16_t acc = 0;
-  uint8_t bits = 0;
-
-  for (uint8_t i = 0; i < TRAM8_NUM_GATES; i++) {
-    if (bits < 5) {
-      acc |= (uint16_t)(buf[pos++] & 0x7F) << bits;
-      bits += 7;
-    }
-    dac[i] |= (uint16_t)(acc & 0x1F);
-    acc >>= 5;
-    bits -= 5;
-  }
-
-  *form = TRAM8_FORM_FULL;
+  tram8_dac_decoder_t decoder = {0};
+  for (uint8_t pos = TRAM8_COARSE_DAC_OFFSET; pos < len - 1; ++pos)
+    tram8_decode_byte(&decoder, buf, pos, dac + decoder.channel);
   return 0;
 }
 

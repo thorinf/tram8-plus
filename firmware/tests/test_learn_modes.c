@@ -12,22 +12,66 @@ static unsigned button_reads, menu_presses;
 static uint8_t playing;
 
 // Stub hardware boundaries; compile the actual menu, dispatcher, mapper and learn code.
-#define MAX5825_CONTROL_H
 #define TWI_CONTROL_H
+#define TW_MT_DATA_ACK 0x28
+enum { PC2 = 2 };
+static uint8_t PORTC = 1 << PC2;
+static uint16_t code[NUM_GATES];
+static uint8_t command, high, phase, nack, latch_mask, latch_at, staged_at[NUM_GATES];
+static unsigned latches;
 static void twi_init(void) {}
-static void max5825_init(void) {}
-static void max5825_write(uint8_t gate, uint16_t value) {
-  dac[gate] = value;
+static uint8_t twi_start(uint8_t address);
+static uint8_t twi_write(uint8_t byte);
+static uint8_t twi_stop(void) {
+  return 1;
 }
-static void max5825_write_all(const uint16_t* values) {
-  memcpy(dac, values, sizeof(dac));
-}
+static void _delay_us(double us);
 
 #define main firmware_main
 #include "../src/main.c"
 #undef main
 
 uint8_t UBRRH, UBRRL, UCSRB, UCSRC, TCCR2, OCR2, TCNT2, TIMSK, UDR;
+
+static uint8_t twi_start(uint8_t address) {
+  assert(address == 0x20 && (PORTC & (1 << PC2)));
+  phase = 0;
+  return 1;
+}
+
+static uint8_t twi_write(uint8_t byte) {
+  if (phase == 0) {
+    command = byte;
+  } else if (phase == 1) {
+    high = byte;
+  } else {
+    uint8_t ch = command & 0x0F;
+    assert(ch < NUM_GATES && !(byte & 0x0F));
+    if (nack == ch + 1)
+      return 0;
+    code[ch] = ((uint16_t)high << 4) | (byte >> 4);
+    if ((command & 0xF0) == 0xB0) {
+      dac[ch] = code[ch];
+    } else {
+      assert((command & 0xF0) == 0x80);
+      staged_at[ch] = rb_tail;
+    }
+  }
+  phase = (phase + 1) % 3;
+  return TW_MT_DATA_ACK;
+}
+
+static void _delay_us(double us) {
+  (void)us;
+  if (PORTC & (1 << PC2))
+    return;
+  ++latches;
+  latch_at = rb_tail;
+  latch_mask = 0;
+  for (uint8_t i = 0; i < NUM_GATES; ++i)
+    latch_mask |= gates[i] << i;
+  memcpy(dac, code, sizeof(dac));
+}
 
 void test_tick(void) {
   timer_ticks = 255;
@@ -214,18 +258,71 @@ static void test_menu_discards_pending_notes(void) {
   assert(learn_get_current_gate() == 0 && midi_mapper_get_channel() == 9);
 }
 
+static void receive_sysex(const uint8_t* stream, uint8_t len) {
+  assert(len < RB_SIZE);
+  rb_head = rb_tail = 0;
+  for (uint8_t i = 0; i < len; ++i)
+    rb[rb_head++] = stream[i];
+  playing = 1;
+  button_reads = 0;
+  learn_button.state = BUTTON_IDLE;
+  learn_button.ticks = 0;
+  latches = 0;
+  sysex_mode_loop();
+}
+
 static void test_interrupted_sysex(void) {
   reset(MODE_SYSEX);
   // Note and CC status cancel frames. A real-time clock can interleave.
   const uint8_t stream[] = {
       0xF0, 0x7D, 0x10, 0x91, 0, 0xF7, 0xF0, 0x7D, 0x40, 0xB2, 0xF7, 0xF0, 0x7D, 0xF8, 0x21, 0xF7};
-  for (uint8_t i = 0; i < sizeof(stream); ++i)
-    rb[rb_head++] = stream[i];
-  playing = 1;
-  button_reads = 0;
-  learn_button.state = BUTTON_IDLE;
-  sysex_mode_loop();
+  receive_sysex(stream, sizeof(stream));
   assert(!gates[0] && !gates[4] && gates[1] && dac[0] == 0);
+}
+
+static void test_sysex_latch(void) {
+  reset(MODE_SYSEX);
+  const uint16_t values[] = {0x123, 0xFFF, 0xABC, 0x789, 1, 31, 32, 0x800};
+  uint8_t buf[40];
+  uint8_t len = tram8_pack(buf, 0xA5, values, TRAM8_FORM_FULL);
+  receive_sysex(buf, len - 1);
+  const uint8_t ready[] = {13, 14, 15, 15, 16, 17, 17, 18};
+  assert(memcmp(staged_at, ready, sizeof(ready)) == 0);
+  assert(memcmp(code, values, sizeof(code)) == 0);
+  assert(!latches && !gates[0] && !dac[0]);
+
+  buf[len - 2] |= 0x40;
+  receive_sysex(buf, len);
+  assert(!latches && !gates[0]);
+  buf[len - 2] &= 0x3F;
+  nack = 4;
+  receive_sysex(buf, len);
+  assert(!latches && !gates[0]);
+  nack = 0;
+
+  // A 20-byte state frame must be discarded before the next valid snapshot.
+  uint8_t stream[20 + TRAM8_LEN_FULL + 1] = {0xF0, 0x7D, 0x10, 1, [19] = 0xF7};
+  receive_sysex(stream, 20);
+  assert(!latches && !gates[0]);
+  memcpy(stream + 20, buf, 15);
+  stream[35] = 0xF8;
+  memcpy(stream + 36, buf + 15, len - 15);
+  receive_sysex(stream, sizeof(stream));
+  assert(latches == 1 && latch_at == sizeof(stream) && latch_mask == 0xA5);
+  assert(memcmp(dac, values, sizeof(dac)) == 0);
+
+  reset(MODE_SYSEX);
+  uint8_t pos = len - 1;
+  pos += tram8_pack(buf + pos, 2, values, TRAM8_FORM_GATES);
+  pos += tram8_pack_dac_full_target(buf + pos, 3, 0x456);
+  receive_sysex(buf, pos);
+  assert(!latches && gates[1] && !dac[0] && dac[3] == 0x456);
+
+  len = tram8_pack(buf, 0x42, values, TRAM8_FORM_COARSE);
+  receive_sysex(buf, len);
+  assert(latches == 1 && latch_at == len && latch_mask == 0x42);
+  for (uint8_t i = 0; i < NUM_GATES; ++i)
+    assert(dac[i] == (values[i] & 0xFE0) && staged_at[i] == i + 6);
 }
 
 int main(void) {
@@ -237,6 +334,7 @@ int main(void) {
   test_cc_and_velocity_routing();
   test_menu_discards_pending_notes();
   test_interrupted_sysex();
+  test_sysex_latch();
   puts("All learn mode transition tests passed!");
   return 0;
 }
