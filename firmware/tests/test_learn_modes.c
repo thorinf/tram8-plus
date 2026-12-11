@@ -180,12 +180,63 @@ static void test_learn_from_sysex(void) {
   assert(map_updates == 2 && mode_updates == 1);
 }
 
+static void test_cc_and_velocity_routing(void) {
+  reset(MODE_CC);
+  MidiMsg control = {0xB9, 69, 92, 3};
+  MidiMsg note = {0x99, 60, 100, 3};
+  handle_midi_message(&control);
+  handle_midi_message(&note);
+  assert(gates[0] && dac[0] == 92 << 5);
+  note.d2 = 0;
+  handle_midi_message(&note);
+  assert(!gates[0] && dac[0] == 92 << 5);
+
+  select_menu(MODE_VELOCITY);
+  note.d2 = 100;
+  handle_midi_message(&note);
+  handle_midi_message(&control);
+  assert(gates[0] && dac[0] == 100 << 5);
+  note.d2 = 0;
+  handle_midi_message(&note);
+  assert(!gates[0] && dac[0] == 0);
+}
+
+static void test_menu_discards_pending_notes(void) {
+  reset(MODE_VELOCITY);
+  rb[rb_head++] = 0x92;
+  rb[rb_head++] = 80;
+  rb[rb_head++] = 100;
+  select_menu(0);
+  playing = 1;
+  button_reads = 0;
+  learn_button.state = BUTTON_IDLE;
+  play_mode_loop();
+  assert(learn_get_current_gate() == 0 && midi_mapper_get_channel() == 9);
+}
+
+static void test_interrupted_sysex(void) {
+  reset(MODE_SYSEX);
+  // Note and CC status cancel frames. A real-time clock can interleave.
+  const uint8_t stream[] = {
+      0xF0, 0x7D, 0x10, 0x91, 0, 0xF7, 0xF0, 0x7D, 0x40, 0xB2, 0xF7, 0xF0, 0x7D, 0xF8, 0x21, 0xF7};
+  for (uint8_t i = 0; i < sizeof(stream); ++i)
+    rb[rb_head++] = stream[i];
+  playing = 1;
+  button_reads = 0;
+  learn_button.state = BUTTON_IDLE;
+  sysex_mode_loop();
+  assert(!gates[0] && !gates[4] && gates[1] && dac[0] == 0);
+}
+
 int main(void) {
   for (uint8_t mode = MODE_VELOCITY; mode <= MODE_CC; ++mode) {
     test_cancel(mode, 0);
     test_cancel(mode, 1);
   }
   test_learn_from_sysex();
+  test_cc_and_velocity_routing();
+  test_menu_discards_pending_notes();
+  test_interrupted_sysex();
   puts("All learn mode transition tests passed!");
   return 0;
 }

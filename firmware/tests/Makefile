@@ -1,14 +1,9 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -std=c99 -g -I../src
 SRC_DIR = ../src
-TEST_DIR = .
-
-MIDI_PARSER_SRC = $(SRC_DIR)/midi_parser.c
-UI_SRC = $(SRC_DIR)/ui.c
-NOTE_STACK_SRC = $(SRC_DIR)/note_stack.c
-LEARN_SRC = $(SRC_DIR)/midi_learn.c $(SRC_DIR)/midi_mapper.c
 
 TESTS = test_midi_parser test_button test_sysex test_note_stack test_learn_modes test_mapper_eeprom
+HEADERS = $(wildcard $(SRC_DIR)/*.h stubs/*/*.h) ../../protocol/tram8_sysex.h
 
 .PHONY: all clean test
 
@@ -24,23 +19,16 @@ test: all
 	@./test_mapper_eeprom
 	@echo "All tests completed!"
 
-test_midi_parser: test_midi_parser.c $(MIDI_PARSER_SRC)
-	$(CC) $(CFLAGS) -o $@ $^
+test_midi_parser: $(SRC_DIR)/midi_parser.c
+test_button: $(SRC_DIR)/ui.c
+test_note_stack: $(SRC_DIR)/note_stack.c
+test_mapper_eeprom: $(SRC_DIR)/midi_mapper.c
+test_learn_modes: $(SRC_DIR)/main.c $(SRC_DIR)/midi_learn.c $(SRC_DIR)/midi_mapper.c \
+                  $(SRC_DIR)/midi_parser.c $(SRC_DIR)/ui.c $(SRC_DIR)/note_stack.c
 
-test_button: test_button.c $(UI_SRC)
-	$(CC) $(CFLAGS) -o $@ $^
-
-test_sysex: test_sysex.c ../../protocol/tram8_sysex.h
-	$(CC) $(CFLAGS) -o $@ $<
-
-test_note_stack: test_note_stack.c $(NOTE_STACK_SRC)
-	$(CC) $(CFLAGS) -o $@ $^
-
-test_learn_modes: test_learn_modes.c $(LEARN_SRC) $(MIDI_PARSER_SRC) $(UI_SRC) $(NOTE_STACK_SRC)
-	$(CC) $(CFLAGS) -Istubs -o $@ $^
-
-test_mapper_eeprom: test_mapper_eeprom.c $(SRC_DIR)/midi_mapper.c
-	$(CC) $(CFLAGS) -Istubs -o $@ $^
+# test_learn_modes.c includes main.c directly to stub hardware access.
+$(TESTS): %: %.c $(HEADERS) Makefile
+	$(CC) $(CFLAGS) -Istubs -o $@ $(filter-out $(SRC_DIR)/main.c,$(filter %.c,$^))
 
 clean:
 	rm -f $(TESTS)

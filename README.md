@@ -9,15 +9,16 @@ optional VST3 plugin for bridging a DAW to the hardware.
 | Mode | Description |
 |------|-------------|
 | Velocity | Gate on/off from note events, DAC outputs note velocity as 0–5V |
-| CC | Gate on/off from note events, DAC tracks a configurable MIDI CC as 0–5V |
+| CC | Gates follow mapped notes. CC 69–76 drive DAC outputs 1–8 at 0–5V |
 | SysEx | Direct control of all 8 gates and 12-bit DAC values via packed SysEx messages |
 
-Each gate can be independently configured with a MIDI channel and note filter.
+In Velocity and CC modes, MIDI learn assigns one note per gate. The first note sets the
+shared MIDI channel for all eight gates.
 
 ### Install
 
-Download `tram8-firmware.syx` from the [latest release](../../releases/latest), put the module in
-SysEx mode, and send the file with any MIDI SysEx tool.
+Download `tram8-firmware.syx` from the [latest release](../../releases/latest), start the module
+in bootloader mode, and send the file with a MIDI SysEx tool.
 
 ## VST3 Plugin
 
@@ -30,7 +31,13 @@ CoreMIDI. Per-gate configuration of channel, note, and DAC mode (velocity, pitch
 
 Open **Settings** to choose a **MIDI output** and a **SysEx update** mode. **Fixed size** is the
 default for consistent update timing. Choose **Efficient** to send shorter messages when possible.
-Use firmware v1.1.0 or later.
+Use firmware v1.1.0 or later and select **SysEx** on the module (fourth menu position).
+
+For builds with **DAC Control**, enable **MPE Mode** on the plugin in Ableton Live.
+With Live's lower zone,
+set **DAC** to **Pitch**, **DAC Ch** to **1** and **DAC Control** to **Voice 1**. The gate and
+pitch output follow MIDI channel 2. Voice 2 follows channel 3, and so on. Set the number of
+member channels in Live to cover the highest voice you use. Choose **Mono** for last-note priority.
 
 ### Install
 

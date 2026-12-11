@@ -324,6 +324,12 @@ impl Engine {
         self.sent = None;
     }
 
+    pub fn disconnect(&mut self) -> Option<[u8; 6]> {
+        // Release only the old port's gates. The next port needs a full snapshot.
+        let last = self.sent.take()?;
+        (last.mask != 0).then_some([0xf0, 0x7d, 0x10, 0, 0, 0xf7])
+    }
+
     fn cc_value(&self, gate: usize) -> u16 {
         let [_, _, _, channel, cc, _] = self.gates[gate].0;
         let values = if channel < 0 {
@@ -366,10 +372,14 @@ impl Engine {
             if field == 2 {
                 self.pulse_velocity &= !bit;
             }
-            if old_member != member || field == 2 || field == 3 && member.is_none() {
+            if old_member != member || field == 2 || field == 3 && mode == 1 && member.is_none() {
                 self.pitch_held[gate].len = 0;
-                self.current.dac[gate] = if mode == 2 { self.cc_value(gate) } else { 0 };
-            } else if field == 4 && mode == 2 {
+                self.current.dac[gate] = match mode {
+                    0 => u16::from(self.held[gate].top().map_or(0, |n| n.velocity)) << 5,
+                    2 => self.cc_value(gate),
+                    _ => 0,
+                };
+            } else if matches!(field, 3 | 4) && mode == 2 {
                 self.current.dac[gate] = self.cc_value(gate);
             }
         } else if let Some(index) = id.checked_sub(CC_BASE).filter(|i| *i < CC_COUNT) {
@@ -566,6 +576,35 @@ mod tests {
         e.begin_block();
         assert_eq!(send(&mut e)[3..6], [0, 0, 0]);
         assert!(e.frame(&mut [0; FRAME_BYTES]).is_none());
+    }
+
+    #[test]
+    fn disconnect_releases_sent_gates_and_resends_held_notes() {
+        for mode in SysExMode::CHOICES {
+            let mut e = Engine {
+                sysex_mode: mode,
+                ..Engine::default()
+            };
+            send(&mut e);
+            assert_eq!(e.disconnect(), None);
+            e.note(0, 67, 1.0);
+            let held = send(&mut e);
+            assert_eq!(e.disconnect(), Some([0xf0, 0x7d, 0x10, 0, 0, 0xf7]));
+            e.begin_block();
+            assert_eq!(send(&mut e), held);
+        }
+    }
+
+    #[test]
+    fn velocity_follows_held_note_across_dac_edits() {
+        let mut e = Engine::default();
+        e.note(0, 60, 1.0);
+        e.param(400, normalize(3, 4), 0);
+        assert_eq!(e.current.dac[0], 127 << 5);
+        e.param(300, normalize(2, 2), 0);
+        assert_eq!(e.current.dac[0], 0);
+        e.param(300, normalize(2, 0), 0);
+        assert_eq!(e.current.dac[0], 127 << 5);
     }
 
     #[test]
