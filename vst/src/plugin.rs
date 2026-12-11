@@ -2,6 +2,7 @@
 
 use crate::engine::*;
 use crate::midi::{self, MidiOutput};
+use crate::sender::Sender;
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
@@ -163,7 +164,7 @@ unsafe fn attribute(message: &ComRef<IMessage>, name: &CStr) -> Option<i64> {
 #[derive(Default)]
 struct Processing {
     engine: Engine,
-    midi: Option<MidiOutput>,
+    sender: Option<Sender>,
     destination: u32,
     preferred_output: Option<i32>,
 }
@@ -171,26 +172,21 @@ struct Processing {
 impl Processing {
     fn set_destination(&mut self, endpoint: u32) {
         if self.destination != endpoint {
-            if let (Some(midi), Some(release)) = (&self.midi, self.engine.disconnect()) {
-                midi.send(self.destination, &release);
-            }
             self.destination = endpoint;
+            self.resync();
         }
     }
 
-    fn send(&mut self) -> bool {
-        let endpoint = self.destination;
-        let Some(midi) = self.midi.as_ref().filter(|_| endpoint != 0) else {
-            return false;
-        };
-        let mut frame = [0; FRAME_BYTES];
-        if let Some((len, out)) = self.engine.frame(&mut frame) {
-            if midi.send(endpoint, &frame[..len]) {
-                self.engine.mark_sent(out);
-                return true;
-            }
+    fn resync(&self) {
+        if let Some(sender) = &self.sender {
+            sender.reset(self.destination);
         }
-        false
+    }
+
+    fn send(&self) -> bool {
+        self.sender
+            .as_ref()
+            .is_some_and(|sender| sender.submit(self.engine.output()))
     }
 }
 
@@ -219,14 +215,17 @@ impl IPluginBaseTrait for Processor {
     unsafe fn initialize(&self, host: *mut FUnknown) -> tresult {
         self.connection.initialize(host);
         let mut processing = self.processing.lock().unwrap();
-        processing.midi = MidiOutput::open();
+        processing.sender = MidiOutput::open()
+            .and_then(|midi| Sender::start(move |endpoint, bytes| midi.send(endpoint, bytes)));
         let endpoint = midi::resolve_destination(processing.preferred_output);
-        processing.set_destination(endpoint);
+        processing.destination = endpoint;
+        processing.resync();
         kResultOk
     }
     unsafe fn terminate(&self) -> tresult {
         self.connection.terminate();
-        self.processing.lock().unwrap().midi.take();
+        let sender = self.processing.lock().unwrap().sender.take();
+        drop(sender);
         kResultOk
     }
 }
@@ -326,9 +325,8 @@ impl IComponentTrait for Processor {
         let mut processing = self.processing.lock().unwrap();
         if active == 0 {
             processing.engine.reset_runtime();
-        } else {
-            processing.engine.resync();
         }
+        processing.resync();
         processing.send();
         kResultOk
     }
@@ -341,7 +339,8 @@ impl IComponentTrait for Processor {
         processing.engine.gates = project.gates;
         processing.engine.sysex_mode = project.mode;
         processing.preferred_output = project.midi_output;
-        processing.set_destination(endpoint);
+        processing.destination = endpoint;
+        processing.resync();
         processing.engine.reset_runtime();
         kResultOk
     }
