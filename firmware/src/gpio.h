@@ -10,8 +10,6 @@
 #endif
 
 void gpio_init(void);
-void led_init(void);
-void button_init(void);
 void gate_set(uint8_t gate_index, uint8_t state);
 void gate_set_mask(uint8_t mask);
 void led_on(void);

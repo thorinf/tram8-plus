@@ -36,8 +36,8 @@ assert_msg_equals(const MidiMsg* expected, const MidiMsg* actual, const char* te
 }
 
 static void test_running_status() {
-  uint8_t bytes[] = {0x90, 60, 64, 0x90, 62, 32};
-  MidiMsgVector result = process_bytes(bytes, 6);
+  uint8_t bytes[] = {0x90, 60, 64, 62, 32};
+  MidiMsgVector result = process_bytes(bytes, sizeof(bytes));
 
   assert(result.count == 2);
 

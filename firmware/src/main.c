@@ -11,7 +11,6 @@
 #include <avr/eeprom.h>
 #include <avr/interrupt.h>
 #include <avr/io.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <util/atomic.h>
 #include <util/delay.h>
@@ -27,10 +26,6 @@ static volatile uint8_t timer_ticks = 0;
 
 static button_t learn_button = {BUTTON_IDLE, 0, read_button};
 static uint8_t module_mode = MODE_VELOCITY;
-
-static void handle_velocity(const MidiMsg* msg);
-static void handle_cc(const MidiMsg* msg);
-static void (*handle_midi_message)(const MidiMsg* msg) = handle_velocity;
 
 void USART_Init(unsigned int ubrr) {
   UBRRH = (unsigned char)(ubrr >> 8);
@@ -102,55 +97,40 @@ static void clear_gate_runtime(void) {
 
 static void set_mode(uint8_t mode) {
   module_mode = mode;
-  handle_midi_message = (mode == MODE_CC) ? handle_cc : handle_velocity;
   clear_gate_runtime();
+  // Discard events queued while the menu was open before playing or learning.
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    rb_tail = rb_head;
+    rb_overflow = 0;
+  }
 }
 
-static void velocity_note_on(uint8_t note, uint8_t velocity) {
+static void note_on(uint8_t note, uint8_t velocity) {
   uint8_t gate_candidates = midi_mapper_get_gates(note);
   while (gate_candidates) {
     uint8_t gate_index = pop_lsb(&gate_candidates);
     note_stack_push(&gate_stacks[gate_index], note, velocity);
     gate_set(gate_index, 1);
-    max5825_write(gate_index, (uint16_t)velocity << 5);
+    if (module_mode == MODE_VELOCITY)
+      max5825_write(gate_index, (uint16_t)velocity << 5);
   }
 }
 
-static void velocity_note_off(uint8_t note) {
+static void note_off(uint8_t note) {
   uint8_t gate_candidates = midi_mapper_get_gates(note);
   while (gate_candidates) {
     uint8_t gate_index = pop_lsb(&gate_candidates);
     note_stack_remove(&gate_stacks[gate_index], note);
     if (note_stack_empty(&gate_stacks[gate_index])) {
       gate_set(gate_index, 0);
-      max5825_write(gate_index, 0);
-    } else {
+    }
+    if (module_mode == MODE_VELOCITY) {
       max5825_write(gate_index, (uint16_t)note_stack_top_vel(&gate_stacks[gate_index]) << 5);
     }
   }
 }
 
-static void cc_note_on(uint8_t note, uint8_t velocity) {
-  uint8_t gate_candidates = midi_mapper_get_gates(note);
-  while (gate_candidates) {
-    uint8_t gate_index = pop_lsb(&gate_candidates);
-    note_stack_push(&gate_stacks[gate_index], note, velocity);
-    gate_set(gate_index, 1);
-  }
-}
-
-static void cc_note_off(uint8_t note) {
-  uint8_t gate_candidates = midi_mapper_get_gates(note);
-  while (gate_candidates) {
-    uint8_t gate_index = pop_lsb(&gate_candidates);
-    note_stack_remove(&gate_stacks[gate_index], note);
-    if (note_stack_empty(&gate_stacks[gate_index])) {
-      gate_set(gate_index, 0);
-    }
-  }
-}
-
-static void handle_velocity(const MidiMsg* msg) {
+static void handle_midi_message(const MidiMsg* msg) {
   const uint8_t status = msg->status & 0xF0;
   const uint8_t channel = msg->status & 0x0F;
   const uint8_t note = msg->d1;
@@ -173,50 +153,16 @@ static void handle_velocity(const MidiMsg* msg) {
   switch (status) {
     case 0x90:
       if (velocity > 0) {
-        velocity_note_on(note, velocity);
+        note_on(note, velocity);
       } else {
-        velocity_note_off(note);
+        note_off(note);
       }
       break;
     case 0x80:
-      velocity_note_off(note);
-      break;
-  }
-}
-
-static void handle_cc(const MidiMsg* msg) {
-  const uint8_t status = msg->status & 0xF0;
-  const uint8_t channel = msg->status & 0x0F;
-  const uint8_t note = msg->d1;
-  const uint8_t velocity = msg->d2;
-
-  if (learn_is_active()) {
-    if (status == 0x90 && velocity > 0) {
-      if (g_learn.gate == 0) {
-        midi_mapper_set_channel(channel);
-      }
-      learn_on_note(note);
-    }
-    return;
-  }
-
-  if (channel != midi_mapper_get_channel()) {
-    return;
-  }
-
-  switch (status) {
-    case 0x90:
-      if (velocity > 0) {
-        cc_note_on(note, velocity);
-      } else {
-        cc_note_off(note);
-      }
-      break;
-    case 0x80:
-      cc_note_off(note);
+      note_off(note);
       break;
     case 0xB0:
-      if (msg->d1 >= 69 && msg->d1 <= 76) {
+      if (module_mode == MODE_CC && msg->d1 >= 69 && msg->d1 <= 76) {
         uint8_t dac_ch = msg->d1 - 69;
         max5825_write(dac_ch, (uint16_t)msg->d2 << 5);
       }
@@ -373,9 +319,7 @@ static void play_mode_loop(void) {
 static void menu_mode_loop(void) {
   learn_exit();
   uint8_t menu_index = 0;
-  for (uint8_t gate = 0; gate < NUM_GATES; ++gate) {
-    gate_set(gate, gate == menu_index);
-  }
+  gate_set_mask(1);
 
   for (;;) {
     uint8_t ticks;
@@ -391,33 +335,17 @@ static void menu_mode_loop(void) {
 
     if (learn_button.state == BUTTON_PRESSED) {
       menu_index = (uint8_t)((menu_index + 1) % 4);
-      for (uint8_t gate = 0; gate < NUM_GATES; ++gate) {
-        gate_set(gate, gate == menu_index);
-      }
+      gate_set_mask(1 << menu_index);
     }
 
     if (learn_button.state == BUTTON_HELD) {
-      switch (menu_index) {
-        case 0:
-          set_mode(module_mode == MODE_SYSEX ? MODE_VELOCITY : module_mode);
-          learn_begin();
-          return;
-        case 1:
-          set_mode(MODE_VELOCITY);
-          eeprom_update_byte((uint8_t*)EEPROM_MODE_ADDR, module_mode);
-          break;
-        case 2:
-          set_mode(MODE_CC);
-          eeprom_update_byte((uint8_t*)EEPROM_MODE_ADDR, module_mode);
-          break;
-        case 3:
-          set_mode(MODE_SYSEX);
-          eeprom_update_byte((uint8_t*)EEPROM_MODE_ADDR, module_mode);
-          break;
-      }
-
-      for (uint8_t gate = 0; gate < NUM_GATES; ++gate) {
-        gate_set(gate, 0);
+      if (menu_index == 0) {
+        set_mode(module_mode == MODE_SYSEX ? MODE_VELOCITY : module_mode);
+        learn_begin();
+      } else {
+        // Menu positions 1–3 match the stored mode IDs.
+        set_mode(menu_index);
+        eeprom_update_byte((uint8_t*)EEPROM_MODE_ADDR, module_mode);
       }
       return;
     }

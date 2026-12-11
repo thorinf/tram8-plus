@@ -1,5 +1,12 @@
 # Build artifacts
 firmware/build/
+firmware/tests/test_button
+firmware/tests/test_learn_modes
+firmware/tests/test_mapper_eeprom
+firmware/tests/test_midi_parser
+firmware/tests/test_note_stack
+firmware/tests/test_sysex
+*.dSYM/
 build/
 *.hex
 *.elf
