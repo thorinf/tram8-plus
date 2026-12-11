@@ -260,8 +260,10 @@ impl Held {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Output {
-    mask: u8,
+    pub mask: u8,
     dac: [u16; GATES],
+    mode: SysExMode,
+    pitch_mask: u8,
 }
 
 pub struct Engine {
@@ -275,7 +277,6 @@ pub struct Engine {
     cc: [[u8; 128]; 16],
     any_cc: [u8; 128],
     cc_offsets: [i32; 128],
-    sent: Option<Output>,
 }
 
 impl Default for Engine {
@@ -291,7 +292,6 @@ impl Default for Engine {
             cc: [[0; 128]; 16],
             any_cc: [0; 128],
             cc_offsets: [-1; 128],
-            sent: None,
         }
     }
 }
@@ -320,16 +320,6 @@ impl Engine {
         };
     }
 
-    pub fn resync(&mut self) {
-        self.sent = None;
-    }
-
-    pub fn disconnect(&mut self) -> Option<[u8; 6]> {
-        // Release only the old port's gates. The next port needs a full snapshot.
-        let last = self.sent.take()?;
-        (last.mask != 0).then_some([0xf0, 0x7d, 0x10, 0, 0, 0xf7])
-    }
-
     fn cc_value(&self, gate: usize) -> u16 {
         let [_, _, _, channel, cc, _] = self.gates[gate].0;
         let values = if channel < 0 {
@@ -345,11 +335,7 @@ impl Engine {
             return;
         }
         if id == SYSEX_MODE_PARAM {
-            let mode = SysExMode::from_normalized(value);
-            if self.sysex_mode != mode {
-                self.sysex_mode = mode;
-                self.resync();
-            }
+            self.sysex_mode = SysExMode::from_normalized(value);
         } else if let Some((gate, field)) = field(id) {
             let value = denormalize(field, value);
             if self.gates[gate].0[field] == value {
@@ -466,21 +452,37 @@ impl Engine {
         }
     }
 
-    pub fn frame(&self, buf: &mut [u8; FRAME_BYTES]) -> Option<(usize, Output)> {
+    pub fn output(&self) -> Output {
         let mut out = self.current;
         out.mask |= self.pulse.mask;
+        out.mode = self.sysex_mode;
         for (gate, dac) in out.dac.iter_mut().enumerate() {
+            if self.gates[gate].0[2] == 1 {
+                out.pitch_mask |= 1 << gate;
+            }
             if self.pulse_velocity & !self.current.mask & (1 << gate) != 0 {
                 *dac = self.pulse.dac[gate];
             }
         }
-        if self.sent == Some(out) {
+        out
+    }
+}
+
+impl Output {
+    pub fn release(self) -> Option<[u8; 6]> {
+        (self.mask != 0).then_some([0xf0, 0x7d, 0x10, 0, 0, 0xf7])
+    }
+
+    pub fn frame(self, prev: Option<Self>, buf: &mut [u8; FRAME_BYTES]) -> Option<usize> {
+        let out = self;
+        let prev = prev.filter(|p| p.mode == out.mode);
+        if prev.is_some_and(|p| p.mask == out.mask && p.dac == out.dac) {
             return None;
         }
         let mut dac_changed = true;
         buf[..3].copy_from_slice(&[0xf0, 0x7d, 0x10]);
-        let fixed = self.sysex_mode == SysExMode::FixedSize;
-        if let Some(prev) = self.sent.filter(|_| !fixed) {
+        let fixed = out.mode == SysExMode::FixedSize;
+        if let Some(prev) = prev.filter(|_| !fixed) {
             let gates = out.mask ^ prev.mask;
             let mut dacs = out
                 .dac
@@ -495,22 +497,22 @@ impl Engine {
                     buf[2] =
                         (if out.mask & g != 0 { 0x20 } else { 0x30 }) | g.trailing_zeros() as u8;
                     buf[3] = 0xf7;
-                    return Some((4, out));
+                    return Some(4);
                 }
                 (0, Some((gate, (&dac, _)))) if dacs.next().is_none() => {
-                    let full = self.gates[gate].0[2] == 1;
+                    let full = out.pitch_mask & (1 << gate) != 0;
                     buf[2] = (if full { 0x50 } else { 0x40 }) | gate as u8;
                     buf[3] = (dac >> 5) as u8;
                     buf[4] = (dac & 31) as u8;
                     let end = if full { 5 } else { 4 };
                     buf[end] = 0xf7;
-                    return Some((end + 1, out));
+                    return Some(end + 1);
                 }
                 _ => {}
             }
         }
         buf[3] = out.mask & 127;
-        if fixed || (dac_changed && self.gates.iter().any(|g| g.0[2] == 1)) {
+        if fixed || (dac_changed && out.pitch_mask != 0) {
             buf[2] = 0x11;
             for (&dac, byte) in out.dac.iter().zip(&mut buf[4..12]) {
                 *byte = (dac >> 5) as u8;
@@ -523,7 +525,7 @@ impl Engine {
             }
             buf[17] |= (out.mask & 0x80) >> 2;
             buf[18] = 0xf7;
-            return Some((FRAME_BYTES, out));
+            return Some(FRAME_BYTES);
         }
         buf[4] = out.mask >> 7;
         let mut end = 5;
@@ -534,11 +536,7 @@ impl Engine {
             end = 13;
         }
         buf[end] = 0xf7;
-        Some((end + 1, out))
-    }
-
-    pub fn mark_sent(&mut self, out: Output) {
-        self.sent = Some(out);
+        Some(end + 1)
     }
 }
 
@@ -546,52 +544,58 @@ impl Engine {
 mod tests {
     use super::*;
 
-    fn send(engine: &mut Engine) -> Vec<u8> {
+    fn send(engine: &Engine, last: &mut Option<Output>) -> Vec<u8> {
         let mut bytes = [0; FRAME_BYTES];
-        let (len, output) = engine.frame(&mut bytes).unwrap();
-        engine.mark_sent(output);
+        let output = engine.output();
+        let len = output.frame(*last, &mut bytes).unwrap();
+        *last = Some(output);
         bytes[..len].to_vec()
     }
 
     #[test]
     fn overlapping_velocity_and_short_pulses() {
+        let mut last = None;
         let mut e = Engine::default();
         e.param(SYSEX_MODE_PARAM, 0.0, 0);
         e.param(200, 0.0, 0);
         e.note(0, 60, 1.0);
         e.note(0, 72, 0.5);
         assert_eq!(
-            send(&mut e),
+            send(&e, &mut last),
             [0xf0, 0x7d, 0x10, 1, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0xf7]
         );
         e.begin_block();
         e.note(0, 72, 0.0);
-        assert_eq!(send(&mut e), [0xf0, 0x7d, 0x40, 127, 0xf7]);
+        assert_eq!(send(&e, &mut last), [0xf0, 0x7d, 0x40, 127, 0xf7]);
         e.note(0, 60, 0.0);
-        send(&mut e);
+        send(&e, &mut last);
         e.begin_block();
         e.note(0, 72, 0.5);
         e.note(0, 72, 0.0);
-        assert_eq!(send(&mut e)[3..6], [1, 0, 64]);
+        assert_eq!(send(&e, &mut last)[3..6], [1, 0, 64]);
         e.begin_block();
-        assert_eq!(send(&mut e)[3..6], [0, 0, 0]);
-        assert!(e.frame(&mut [0; FRAME_BYTES]).is_none());
+        assert_eq!(send(&e, &mut last)[3..6], [0, 0, 0]);
+        assert!(e.output().frame(last, &mut [0; FRAME_BYTES]).is_none());
     }
 
     #[test]
     fn disconnect_releases_sent_gates_and_resends_held_notes() {
         for mode in SysExMode::CHOICES {
+            let mut last = None;
             let mut e = Engine {
                 sysex_mode: mode,
                 ..Engine::default()
             };
-            send(&mut e);
-            assert_eq!(e.disconnect(), None);
+            send(&e, &mut last);
+            assert_eq!(last.take().and_then(Output::release), None);
             e.note(0, 67, 1.0);
-            let held = send(&mut e);
-            assert_eq!(e.disconnect(), Some([0xf0, 0x7d, 0x10, 0, 0, 0xf7]));
+            let held = send(&e, &mut last);
+            assert_eq!(
+                last.take().and_then(Output::release),
+                Some([0xf0, 0x7d, 0x10, 0, 0, 0xf7])
+            );
             e.begin_block();
-            assert_eq!(send(&mut e), held);
+            assert_eq!(send(&e, &mut last), held);
         }
     }
 
@@ -609,20 +613,21 @@ mod tests {
 
     #[test]
     fn pitch_and_cc_frames_preserve_routing_and_precision() {
+        let mut last = None;
         let mut e = Engine::default();
         e.param(SYSEX_MODE_PARAM, 0.0, 0);
         e.param(300, 1.0 / 3.0, 0);
         e.param(301, 2.0 / 3.0, 0);
         e.param(401, 3.0 / 16.0, 0);
-        assert_eq!(send(&mut e).len(), FRAME_BYTES);
+        assert_eq!(send(&e, &mut last).len(), FRAME_BYTES);
         e.note(0, 40, 1.0);
-        assert_eq!(send(&mut e), [0xf0, 0x7d, 0x50, 85, 10, 0xf7]);
+        assert_eq!(send(&e, &mut last), [0xf0, 0x7d, 0x50, 85, 10, 0xf7]);
         e.param(CC_BASE + 1, 1.0, 50);
-        assert!(e.frame(&mut [0; FRAME_BYTES]).is_none());
+        assert!(e.output().frame(last, &mut [0; FRAME_BYTES]).is_none());
         e.param(CC_BASE + 2 * 128 + 1, 0.5, 0);
-        assert_eq!(send(&mut e), [0xf0, 0x7d, 0x41, 64, 0xf7]);
+        assert_eq!(send(&e, &mut last), [0xf0, 0x7d, 0x41, 64, 0xf7]);
         e.param(401, 0.0, 0);
-        assert_eq!(send(&mut e), [0xf0, 0x7d, 0x41, 127, 0xf7]);
+        assert_eq!(send(&e, &mut last), [0xf0, 0x7d, 0x41, 127, 0xf7]);
     }
 
     #[test]
@@ -666,15 +671,17 @@ mod tests {
 
     #[test]
     fn full_frame_matches_firmware_wire_format() {
-        let mut e = Engine {
+        let mut last = None;
+        let e = Engine {
             current: Output {
                 mask: 0xa5,
                 dac: [0, 0xfff, 0x123, 0x456, 0x789, 0xabc, 1, 0x800],
+                ..Output::default()
             },
             ..Engine::default()
         };
         assert_eq!(
-            send(&mut e),
+            send(&e, &mut last),
             [
                 0xf0, 0x7d, 0x11, 0x25, 0, 0x7f, 9, 0x22, 0x3c, 0x55, 0, 0x40, 0x60, 0x1f, 0x6c,
                 0x44, 7, 0x20, 0xf7,
@@ -684,28 +691,29 @@ mod tests {
 
     #[test]
     fn fixed_size_sends_full_frames_for_gate_and_dac_changes() {
+        let mut last = None;
         let mut e = Engine::default();
         e.param(300, 2.0 / 3.0, 0);
-        assert_eq!(send(&mut e).len(), FRAME_BYTES);
-        assert!(e.frame(&mut [0; FRAME_BYTES]).is_none());
+        assert_eq!(send(&e, &mut last).len(), FRAME_BYTES);
+        assert!(e.output().frame(last, &mut [0; FRAME_BYTES]).is_none());
         e.note(0, 60, 1.0);
-        let gate = send(&mut e);
+        let gate = send(&e, &mut last);
         assert_eq!(gate.len(), FRAME_BYTES);
         assert_eq!(gate[3..5], [1, 0]);
         e.param(CC_BASE + 1, 0.5, 0);
-        let dac = send(&mut e);
+        let dac = send(&e, &mut last);
         assert_eq!(dac.len(), FRAME_BYTES);
         assert_eq!(dac[3..5], [1, 64]);
 
         e.param(SYSEX_MODE_PARAM, 0.0, 0);
-        assert_eq!(send(&mut e).len(), 14);
+        assert_eq!(send(&e, &mut last).len(), 14);
         e.begin_block();
         e.note(0, 60, 0.0);
-        assert_eq!(send(&mut e), [0xf0, 0x7d, 0x30, 0xf7]);
+        assert_eq!(send(&e, &mut last), [0xf0, 0x7d, 0x30, 0xf7]);
         e.reset_runtime();
         assert_eq!(e.sysex_mode, SysExMode::Efficient);
         e.param(SYSEX_MODE_PARAM, 1.0, 0);
-        assert_eq!(send(&mut e).len(), FRAME_BYTES);
+        assert_eq!(send(&e, &mut last).len(), FRAME_BYTES);
     }
 
     #[test]

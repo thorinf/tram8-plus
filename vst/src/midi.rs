@@ -245,10 +245,31 @@ mod tests {
             let bytes = [0xf0, 0x7d, 0x27, 0xf7];
             let sent = output.send(endpoint, &bytes);
             let received = rx.recv_timeout(Duration::from_secs(2));
+            let sender = crate::sender::Sender::start(move |port, frame| output.send(port, frame))
+                .expect("start MIDI sender");
+            sender.reset(endpoint);
+            let mut engine = crate::engine::Engine::default();
+            engine.param(300, 2.0 / 3.0, 0);
+            for value in 0..=127 {
+                engine.param(crate::engine::CC_BASE + 1, value as f64 / 127.0, 0);
+                sender.submit(engine.output());
+            }
+            let mut frames = 0;
+            loop {
+                let frame = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("final CC value");
+                assert_eq!(frame.len(), 19);
+                frames += 1;
+                if frame[4] == 127 {
+                    break;
+                }
+            }
             MIDIEndpointDispose(endpoint);
             assert_eq!(resolve_destination(Some(id)), resolve_destination(None));
             assert!(sent);
             assert_eq!(received.unwrap(), bytes);
+            assert!((1..128).contains(&frames));
         }
     }
 }
