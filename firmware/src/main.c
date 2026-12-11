@@ -170,9 +170,8 @@ static void handle_midi_message(const MidiMsg* msg) {
   }
 }
 
-static void handle_sysex(const uint8_t* buf, uint8_t len) {
+static void handle_sysex(const uint8_t* buf, uint8_t len, uint8_t staged) {
   uint8_t gate_mask;
-  uint16_t dac[TRAM8_NUM_GATES];
   tram8_form_t form;
 
   if (len >= TRAM8_LEN_GATE_TARGET && buf[0] == TRAM8_SYSEX_START &&
@@ -201,28 +200,34 @@ static void handle_sysex(const uint8_t* buf, uint8_t len) {
     }
   }
 
-  if (tram8_parse(buf, len, &gate_mask, dac, &form) != 0)
+  if (tram8_parse_header(buf, len, &gate_mask, &form) != 0)
     return;
 
-  if (form != TRAM8_FORM_GATES)
-    max5825_write_all(dac);
-  gate_set_mask(gate_mask);
+  if (form == TRAM8_FORM_GATES) {
+    gate_set_mask(gate_mask);
+    return;
+  }
+
+  // An interrupted frame may have left stale CODE registers.
+  if (staged != TRAM8_NUM_GATES)
+    return;
+
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    gate_set_mask(gate_mask);
+    max5825_latch();
+  }
 }
 
 static void sysex_mode_loop(void) {
-  uint8_t syx_buf[TRAM8_LEN_LEGACY_FULL];
+  uint8_t syx_buf[TRAM8_LEN_FULL];
   uint8_t syx_len = 0;
-  uint8_t in_sysex = 0;
+  tram8_dac_decoder_t decoder = {0};
 
   for (;;) {
-    uint8_t overflow;
-    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-      overflow = rb_overflow;
-    }
-    if (rb_tail == rb_head && overflow) {
-      in_sysex = 0;
+    if (rb_overflow) {
       syx_len = 0;
       ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        rb_tail = rb_head;
         rb_overflow = 0;
       }
     }
@@ -233,35 +238,33 @@ static void sysex_mode_loop(void) {
         continue; // skip real-time
 
       if (byte == TRAM8_SYSEX_START) {
-        in_sysex = 1;
-        syx_len = 0;
-        syx_buf[syx_len++] = byte;
+        decoder = (tram8_dac_decoder_t){0};
+        syx_buf[0] = byte;
+        syx_len = 1;
         continue;
       }
 
-      if (!in_sysex)
+      if (!syx_len)
         continue;
 
       if (byte == TRAM8_SYSEX_END) {
         syx_buf[syx_len++] = byte;
-        handle_sysex(syx_buf, syx_len);
-        in_sysex = 0;
+        handle_sysex(syx_buf, syx_len, decoder.channel);
         syx_len = 0;
         continue;
       }
 
-      if (byte >= 0x80) {
-        in_sysex = 0;
+      if (byte >= 0x80 || syx_len >= sizeof(syx_buf) - 1) {
         syx_len = 0;
         continue;
       }
 
-      if (syx_len < sizeof(syx_buf) - 1) {
-        syx_buf[syx_len++] = byte;
-      } else {
-        in_sysex = 0;
+      syx_buf[syx_len++] = byte;
+      uint16_t values[2];
+      uint8_t first = decoder.channel;
+      tram8_decode_byte(&decoder, syx_buf, syx_len - 1, values);
+      if (decoder.channel != first && !max5825_stage(first, values, decoder.channel - first))
         syx_len = 0;
-      }
     }
 
     uint8_t ticks;

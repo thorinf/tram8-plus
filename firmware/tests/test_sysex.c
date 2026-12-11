@@ -94,20 +94,6 @@ static void test_full_roundtrip(void) {
   printf("full_roundtrip passed\n");
 }
 
-static void test_legacy_full_frame(void) {
-  const uint8_t frame[] = {0xF0, 0x7D, 0x10, 0x25, 0x01, 0x00, 0x7F, 0x09, 0x22, 0x3C,
-                           0x55, 0x00, 0x40, 0x60, 0x1F, 0x6C, 0x44, 0x07, 0x00, 0xF7};
-  const uint16_t expected[8] = {0x000, 0xFFF, 0x123, 0x456, 0x789, 0xABC, 0x001, 0x800};
-  uint8_t gate_out;
-  uint16_t dac_out[8];
-  tram8_form_t form;
-  assert(tram8_parse(frame, sizeof(frame), &gate_out, dac_out, &form) == 0);
-  assert(gate_out == 0xA5);
-  assert(form == TRAM8_FORM_FULL);
-  assert(memcmp(dac_out, expected, sizeof(expected)) == 0);
-  printf("legacy_full_frame passed\n");
-}
-
 static void test_gate8_bit7(void) {
   uint8_t buf[24];
   uint16_t dac_in[8] = {0};
@@ -280,11 +266,14 @@ static void test_parse_rejects_unsupported_lengths(void) {
   uint16_t dac_out[8];
   tram8_form_t form;
 
-  for (uint8_t len = TRAM8_LEN_GATES + 1; len < sizeof(buf); len++) {
-    if (len == TRAM8_LEN_COARSE || len == TRAM8_LEN_FULL)
-      continue;
+  for (uint8_t len = TRAM8_LEN_GATES; len < sizeof(buf); len++) {
     buf[len - 1] = TRAM8_SYSEX_END;
-    assert(tram8_parse(buf, len, &gate_out, dac_out, &form) == -1);
+    buf[2] = TRAM8_CMD_STATE_FULL;
+    if (len != TRAM8_LEN_FULL)
+      assert(tram8_parse(buf, len, &gate_out, dac_out, &form) == -1);
+    buf[2] = TRAM8_CMD_STATE;
+    if (len != TRAM8_LEN_GATES && len != TRAM8_LEN_COARSE)
+      assert(tram8_parse(buf, len, &gate_out, dac_out, &form) == -1);
     buf[len - 1] = 0;
   }
 
@@ -367,7 +356,6 @@ int main(void) {
   test_gates_only();
   test_coarse_roundtrip();
   test_full_roundtrip();
-  test_legacy_full_frame();
   test_gate8_bit7();
   test_all_data_bytes_7bit();
   test_velocity_precision();

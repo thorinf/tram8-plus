@@ -31,7 +31,8 @@ CoreMIDI. Per-gate configuration of channel, note, and DAC mode (velocity, pitch
 
 Open **Settings** to choose a **MIDI output** and a **SysEx update** mode. **Fixed size** is the
 default for consistent update timing. Choose **Efficient** to send shorter messages when possible.
-Use firmware v1.1.0 or later and select **SysEx** on the module (fourth menu position).
+Use v1.1.0 or later of both the plugin and firmware for 19-byte full updates.
+Select **SysEx** on the module (fourth menu position).
 
 For builds with **DAC Control**, enable **MPE Mode** on the plugin in Ableton Live.
 With Live's lower zone,
