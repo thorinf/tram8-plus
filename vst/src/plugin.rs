@@ -171,8 +171,10 @@ struct Processing {
 impl Processing {
     fn set_destination(&mut self, endpoint: u32) {
         if self.destination != endpoint {
+            if let (Some(midi), Some(release)) = (&self.midi, self.engine.disconnect()) {
+                midi.send(self.destination, &release);
+            }
             self.destination = endpoint;
-            self.engine.resync();
         }
     }
 
@@ -291,7 +293,7 @@ impl IComponentTrait for Processor {
         }
         info.mediaType = media;
         info.direction = direction;
-        info.channelCount = if media == EVENT { 1 } else { 2 };
+        info.channelCount = if media == EVENT { 16 } else { 2 };
         info.busType = BusTypes_::kMain as BusType;
         info.flags = BusInfo_::BusFlags_::kDefaultActive;
         wstring(
@@ -928,4 +930,19 @@ pub extern "system" fn bundleEntry(_: *mut c_void) -> bool {
 #[no_mangle]
 pub extern "system" fn bundleExit() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advertises_all_midi_channels_to_the_host() {
+        let processor = Processor::default();
+        unsafe {
+            let mut info: BusInfo = std::mem::zeroed();
+            assert_eq!(processor.getBusInfo(EVENT, INPUT, 0, &mut info), kResultOk);
+            assert_eq!(info.channelCount, 16);
+        }
+    }
 }
