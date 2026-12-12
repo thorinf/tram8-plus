@@ -26,8 +26,12 @@ Optional companion plugin that receives MIDI in the DAW and sends packed SysEx t
 CoreMIDI. Each row has its own channel, note, and DAC mode (Velocity, Pitch, CC, Off, or Automation).
 
 <p align="center">
-  <img src="assets/tram8-gpui-editor.png" alt="tram8+ VST UI" width="560">
+  <img src="assets/tram8-dac-levels.png" width="494"
+       alt="tram8+ editor with velocity, pitch, CC and automation level meters">
 </p>
+
+The bar at the right of each row shows the DAC level calculated by the plugin. Its colour
+matches the selected mode. **Off** hides the meter.
 
 Open **Settings** to choose a **MIDI output** and a **SysEx update** mode. **Fixed size** is the
 default for consistent update timing. Choose **Efficient** to send shorter messages when possible.
@@ -36,15 +40,14 @@ and buffers up to four pending gate changes. Faster bursts can lose intermediate
 Use v1.1.0 or later of both the plugin and firmware for 19-byte full updates.
 Select **SysEx** on the module (fourth menu position).
 
-To draw a CV envelope in Ableton Live, set a row's **DAC** to **Automation**. Click the percentage
-under **DAC Control** to select the corresponding parameter, **DAC 1** through **DAC 8**. Drag up
+To draw a CV envelope in Ableton Live, set **DAC Mode** to **Automation**. Click the percentage
+under **Control** to select the corresponding parameter, **DAC 1** through **DAC 8**. Drag up
 or down to set the level, or hold Shift while dragging for fine adjustments. If Live doesn't select
 the parameter, enable **Configure** on the device and move the control. The gate still follows
 notes. The other DAC modes ignore the automation lane.
 
-For builds with **DAC Control**, enable **MPE Mode** on the plugin in Ableton Live.
-With Live's lower zone,
-set **DAC** to **Pitch**, **DAC Ch** to **1** and **DAC Control** to **Voice 1**. The gate and
+To route MPE voices, enable **MPE Mode** on the plugin in Ableton Live. With Live's lower zone,
+set **DAC Mode** to **Pitch**, **DAC Ch** to **1** and **Control** to **Voice 1**. The gate and
 pitch output follow MIDI channel 2. Voice 2 follows channel 3, and so on. Set the number of
 member channels in Live to cover the highest voice you use. Choose **Mono** for last-note priority.
 

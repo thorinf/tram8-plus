@@ -262,7 +262,7 @@ impl Held {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Output {
     pub mask: u8,
-    dac: [u16; GATES],
+    pub dac: [u16; GATES],
     mode: SysExMode,
     full_mask: u8,
 }
