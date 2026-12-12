@@ -571,6 +571,9 @@ impl Render for Editor {
                                     if active { BG } else { MUTED },
                                 )
                                 .size(px(16.))
+                                .pl(px(1.))
+                                .pt(px(1.))
+                                .line_height(px(13.))
                                 .border_1()
                                 .border_color(rgb(0x555555))
                             }))
