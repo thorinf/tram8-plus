@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.3.0
+
+### VST3 Bridge
+
+- Adds **Automation** mode for direct 12-bit control of each DAC. Draw an envelope for **DAC 1**
+  through **DAC 8** in your DAW, or drag the percentage in the editor. The gate still follows notes.
+- Lets each **Pitch** row follow an MPE voice or use **Mono** for last-note priority.
+- Shows live DAC levels in a narrower editor with muted, colour-matched meters.
+- Remembers the MIDI output in each project. If the saved device is offline, the bridge uses
+  the first available output. Switching outputs releases held gates on the previous port.
+- Paces SysEx updates for standard MIDI and sends the latest DAC values during fast automation.
+
+### Firmware
+
+- Preloads DAC values as a SysEx frame arrives. Once the frame is complete and valid, the
+  firmware updates the gates and activates all eight DACs together.
+
+### Upgrading
+
+- Existing projects keep their saved routing. Only DAC levels are now automatable. Older
+  automation lanes for routing and SysEx settings no longer control the plugin.
+- The firmware now requires 19-byte full-state frames. If your bridge predates v1.1.0, update
+  it before installing this firmware. The older 20-byte format is no longer supported.
+
 ## 1.2.1
 
 - Keeps the VST3 editor at a fixed size when opening Settings or editing gate controls.
