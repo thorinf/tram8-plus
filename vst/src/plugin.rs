@@ -131,6 +131,10 @@ impl Connection {
     }
 
     fn send(&self, id: &CStr, name: &CStr, value: i64) {
+        self.send_attrs(id, &[(name, value)]);
+    }
+
+    fn send_attrs(&self, id: &CStr, values: &[(&CStr, i64)]) {
         let Some(peer) = self.peer.lock().unwrap().clone() else {
             return;
         };
@@ -147,7 +151,11 @@ impl Connection {
             if let Some(msg) = ComPtr::<IMessage>::from_raw(obj.cast()) {
                 msg.setMessageID(id.as_ptr());
                 if let Some(attrs) = ComRef::from_raw(msg.getAttributes()) {
-                    attrs.setInt(name.as_ptr(), value);
+                    for &(name, value) in values {
+                        if attrs.setInt(name.as_ptr(), value) != kResultOk {
+                            return;
+                        }
+                    }
                     peer.notify(msg.as_ptr());
                 }
             }
@@ -242,6 +250,30 @@ impl IConnectionPointTrait for Processor {
             return kInvalidArgument;
         };
         let id = msg.getMessageID();
+        if matches(id, c"SetRouting") {
+            let (Some(gate), Some(field), Some(value)) = (
+                attribute(&msg, c"gate").and_then(|n| usize::try_from(n).ok()),
+                attribute(&msg, c"field").and_then(|n| usize::try_from(n).ok()),
+                attribute(&msg, c"value").and_then(|n| i32::try_from(n).ok()),
+            ) else {
+                return kInvalidArgument;
+            };
+            self.processing
+                .lock()
+                .unwrap()
+                .engine
+                .configure(gate, field, value);
+            return kResultOk;
+        }
+        if matches(id, c"SetSysEx") {
+            let mode = match attribute(&msg, c"fixed") {
+                Some(0) => SysExMode::Efficient,
+                Some(1) => SysExMode::FixedSize,
+                _ => return kInvalidArgument,
+            };
+            self.processing.lock().unwrap().engine.sysex_mode = mode;
+            return kResultOk;
+        }
         if matches(id, c"SetMIDIPort") {
             if let Some(ep) = attribute(&msg, c"endpoint").and_then(|ep| u32::try_from(ep).ok()) {
                 if let Some(id) = midi::destination_id(ep) {
@@ -337,6 +369,7 @@ impl IComponentTrait for Processor {
         let endpoint = midi::resolve_destination(project.midi_output);
         let mut processing = self.processing.lock().unwrap();
         processing.engine.gates = project.gates;
+        processing.engine.automation = project.automation;
         processing.engine.sysex_mode = project.mode;
         processing.preferred_output = project.midi_output;
         processing.destination = endpoint;
@@ -349,6 +382,7 @@ impl IComponentTrait for Processor {
             let processing = self.processing.lock().unwrap();
             ProjectState {
                 gates: processing.engine.gates,
+                automation: processing.engine.automation,
                 mode: processing.engine.sysex_mode,
                 midi_output: processing.preferred_output,
             }
@@ -477,6 +511,7 @@ impl IAudioProcessorTrait for Processor {
 
 pub(crate) struct EditorState {
     pub gates: Mutex<[Gate; GATES]>,
+    pub automation: Mutex<[u16; GATES]>,
     fixed_sysex: AtomicBool,
     pub endpoint: AtomicU32,
     pub activity: AtomicU8,
@@ -488,6 +523,7 @@ impl Default for EditorState {
     fn default() -> Self {
         Self {
             gates: Mutex::new(defaults()),
+            automation: Mutex::default(),
             fixed_sysex: AtomicBool::new(true),
             endpoint: AtomicU32::new(0),
             activity: AtomicU8::new(0),
@@ -514,31 +550,69 @@ impl EditorState {
     #[cfg(feature = "editor")]
     pub fn edit(&self, gate: usize, field: usize, value: i32) {
         self.gates.lock().unwrap()[gate].0[field] = value;
-        self.perform_edit(PARAM_BASES[field] + gate as u32, normalize(field, value));
+        self.connection.send_attrs(
+            c"SetRouting",
+            &[
+                (c"gate", gate as i64),
+                (c"field", field as i64),
+                (c"value", i64::from(value)),
+            ],
+        );
+        self.mark_dirty();
     }
 
     #[cfg(feature = "editor")]
     pub fn edit_sysex_mode(&self, mode: SysExMode) {
         self.set_sysex_mode(mode);
-        self.perform_edit(SYSEX_MODE_PARAM, mode.normalized());
+        self.connection.send(
+            c"SetSysEx",
+            c"fixed",
+            i64::from(mode == SysExMode::FixedSize),
+        );
+        self.mark_dirty();
     }
 
     #[cfg(feature = "editor")]
-    fn perform_edit(&self, id: ParamID, value: f64) {
+    pub fn begin_dac(&self, gate: usize) -> u16 {
+        let code = self.automation.lock().unwrap()[gate];
         let handler = self.handler.lock().unwrap().clone();
         if let Some(handler) = handler {
+            let id = DAC_BASE + gate as u32;
             unsafe {
                 handler.beginEdit(id);
-                handler.performEdit(id, value);
-                handler.endEdit(id);
+                // A click without a drag should also identify the parameter to Live.
+                handler.performEdit(id, dac_normalized(code));
             }
         }
+        code
     }
+
+    #[cfg(feature = "editor")]
+    pub fn edit_dac(&self, gate: usize, code: u16) {
+        self.automation.lock().unwrap()[gate] = code;
+        let handler = self.handler.lock().unwrap().clone();
+        if let Some(handler) = handler {
+            unsafe { handler.performEdit(DAC_BASE + gate as u32, dac_normalized(code)) };
+        }
+    }
+
+    #[cfg(feature = "editor")]
+    pub fn end_dac(&self, gate: usize) {
+        let handler = self.handler.lock().unwrap().clone();
+        if let Some(handler) = handler {
+            unsafe { handler.endEdit(DAC_BASE + gate as u32) };
+        }
+    }
+
     #[cfg(feature = "editor")]
     pub fn select(&self, endpoint: u32) {
         self.endpoint.store(endpoint, Relaxed);
         self.connection
             .send(c"SetMIDIPort", c"endpoint", i64::from(endpoint));
+        self.mark_dirty();
+    }
+    #[cfg(feature = "editor")]
+    fn mark_dirty(&self) {
         let handler = self.handler.lock().unwrap().clone();
         if let Some(handler) = handler.and_then(|host| host.cast::<IComponentHandler2>()) {
             unsafe { handler.setDirty(1) };
@@ -627,6 +701,7 @@ impl IEditControllerTrait for Controller {
             return kResultFalse;
         };
         *self.0.gates.lock().unwrap() = project.gates;
+        *self.0.automation.lock().unwrap() = project.automation;
         self.0.set_sysex_mode(project.mode);
         self.0
             .endpoint
@@ -640,7 +715,7 @@ impl IEditControllerTrait for Controller {
         kNotImplemented
     }
     unsafe fn getParameterCount(&self) -> i32 {
-        (GATES * PARAM_BASES.len()) as i32 + CC_COUNT as i32 + 1
+        GATES as i32 + CC_COUNT as i32
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
         let Some(info) = info.as_mut() else {
@@ -651,39 +726,15 @@ impl IEditControllerTrait for Controller {
         }
         let index = index as usize;
         *info = std::mem::zeroed();
-        let original_gate_params = GATES * PITCH_VOICE_FIELD;
-        let voice_start = original_gate_params + 1 + CC_COUNT as usize;
-        if index < original_gate_params || index >= voice_start {
-            let (gate, field) = if index >= voice_start {
-                (index - voice_start, PITCH_VOICE_FIELD)
-            } else {
-                (index / PITCH_VOICE_FIELD, index % PITCH_VOICE_FIELD)
-            };
-            let title = [
-                "Channel",
-                "Note",
-                "DAC Mode",
-                "DAC Channel",
-                "CC Number",
-                "Pitch Voice",
-            ][field];
-            wstring(title, &mut info.title);
-            wstring(title, &mut info.shortTitle);
-            info.id = PARAM_BASES[field] + gate as u32;
-            info.stepCount = STEPS[field];
-            info.defaultNormalizedValue = normalize(field, defaults()[gate].0[field]);
-            info.flags = ParameterInfo_::ParameterFlags_::kIsList
-                | ParameterInfo_::ParameterFlags_::kCanAutomate;
-        } else if index == original_gate_params {
-            info.id = SYSEX_MODE_PARAM;
-            wstring("SysEx Updates", &mut info.title);
-            wstring("SysEx Updates", &mut info.shortTitle);
-            info.stepCount = 1;
-            info.defaultNormalizedValue = SysExMode::default().normalized();
-            info.flags = ParameterInfo_::ParameterFlags_::kIsList
-                | ParameterInfo_::ParameterFlags_::kCanAutomate;
+        if index < GATES {
+            info.id = DAC_BASE + index as u32;
+            let title = format!("DAC {}", index + 1);
+            wstring(&title, &mut info.title);
+            wstring(&title, &mut info.shortTitle);
+            wstring("%", &mut info.units);
+            info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
         } else {
-            let offset = index - original_gate_params - 1;
+            let offset = index - GATES;
             info.id = CC_BASE + offset as u32;
             wstring(
                 &format!("Ch {} CC {} Value", offset / 128 + 1, offset % 128),
@@ -702,10 +753,8 @@ impl IEditControllerTrait for Controller {
         let Some(out) = out.as_mut() else {
             return kInvalidArgument;
         };
-        if id == SYSEX_MODE_PARAM {
-            wstring(SysExMode::from_normalized(value).label(), out);
-        } else if let Some((_, field)) = field(id) {
-            wstring(&label(field, denormalize(field, value)), out);
+        if dac_index(id).is_some() && value.is_finite() {
+            wstring(&format!("{:.2}", value.clamp(0., 1.) * 100.), out);
         } else if hidden(id) {
             wstring(&value.to_string(), out);
         } else {
@@ -727,62 +776,44 @@ impl IEditControllerTrait for Controller {
         }
         let len = (0..128).find(|&i| *string.add(i) == 0).unwrap_or(128);
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(string.cast(), len));
-        if id == SYSEX_MODE_PARAM {
-            if let Some(mode) = SysExMode::CHOICES
-                .into_iter()
-                .find(|mode| mode.label() == text)
-            {
-                *value = mode.normalized();
-                return kResultOk;
-            }
-        } else if let Some((_, field)) = field(id) {
-            for step in 0..=STEPS[field] {
-                let norm = f64::from(step) / f64::from(STEPS[field]);
-                if text == label(field, denormalize(field, norm)) {
-                    *value = norm;
-                    return kResultOk;
-                }
-            }
+        let text = text.trim();
+        let (text, scale) = if dac_index(id).is_some() {
+            (text.strip_suffix('%').unwrap_or(text).trim(), 100.)
         } else if hidden(id) {
-            if let Ok(input) = text.parse::<f64>() {
-                if (0.0..=1.0).contains(&input) {
-                    *value = input;
-                    return kResultOk;
-                }
+            (text, 1.)
+        } else {
+            return kInvalidArgument;
+        };
+        if let Ok(input) = text.parse::<f64>() {
+            if (0.0..=scale).contains(&input) {
+                *value = input / scale;
+                return kResultOk;
             }
         }
         kResultFalse
     }
     unsafe fn normalizedParamToPlain(&self, id: ParamID, value: f64) -> f64 {
-        if id == SYSEX_MODE_PARAM {
-            return SysExMode::from_normalized(value).normalized();
+        if dac_index(id).is_some() {
+            value.clamp(0., 1.) * 100.
+        } else {
+            value
         }
-        field(id).map_or(value, |(_, field)| {
-            (value.clamp(0.0, 1.0) * f64::from(STEPS[field])).round()
-        })
     }
     unsafe fn plainParamToNormalized(&self, id: ParamID, value: f64) -> f64 {
-        if id == SYSEX_MODE_PARAM {
-            return SysExMode::from_normalized(value).normalized();
+        if dac_index(id).is_some() {
+            (value / 100.).clamp(0., 1.)
+        } else {
+            value
         }
-        field(id).map_or(value, |(_, field)| {
-            (value / f64::from(STEPS[field])).clamp(0.0, 1.0)
-        })
     }
     unsafe fn getParamNormalized(&self, id: ParamID) -> f64 {
-        if id == SYSEX_MODE_PARAM {
-            return self.0.sysex_mode().normalized();
-        }
-        field(id).map_or(0.0, |(gate, field)| {
-            normalize(field, self.0.gates.lock().unwrap()[gate].0[field])
+        dac_index(id).map_or(0., |gate| {
+            dac_normalized(self.0.automation.lock().unwrap()[gate])
         })
     }
     unsafe fn setParamNormalized(&self, id: ParamID, value: f64) -> tresult {
-        if id == SYSEX_MODE_PARAM && value.is_finite() {
-            self.0.set_sysex_mode(SysExMode::from_normalized(value));
-            kResultOk
-        } else if let Some((gate, field)) = field(id).filter(|_| value.is_finite()) {
-            self.0.gates.lock().unwrap()[gate].0[field] = denormalize(field, value);
+        if let Some(gate) = dac_index(id).filter(|_| value.is_finite()) {
+            self.0.automation.lock().unwrap()[gate] = dac_code(value);
             kResultOk
         } else if hidden(id) {
             kResultOk
@@ -934,6 +965,73 @@ pub extern "system" fn bundleExit() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_dac_levels_are_visible_and_automatable() {
+        use ParameterInfo_::ParameterFlags_::{kCanAutomate, kIsHidden};
+        let controller = Controller::default();
+        unsafe {
+            let mut info: ParameterInfo = std::mem::zeroed();
+            assert_eq!(controller.getParameterCount(), 8 + CC_COUNT as i32);
+            for i in 0..controller.getParameterCount() {
+                assert_eq!(controller.getParameterInfo(i, &mut info), kResultOk);
+                if i < 8 {
+                    let mut title = [0; 128];
+                    wstring(&format!("DAC {}", i + 1), &mut title);
+                    assert_eq!(info.title, title);
+                    assert_eq!(info.flags, kCanAutomate);
+                    assert_eq!(info.id, DAC_BASE + i as u32);
+                } else {
+                    assert_eq!(info.flags, kIsHidden);
+                    assert_eq!(info.id, CC_BASE + i as u32 - 8);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "editor")]
+    #[test]
+    fn only_touching_a_dac_sends_an_edit_gesture() {
+        #[derive(Default)]
+        struct Host(std::cell::RefCell<Vec<(ParamID, &'static str, f64)>>);
+        impl Class for Host {
+            type Interfaces = (IComponentHandler,);
+        }
+        impl IComponentHandlerTrait for Host {
+            unsafe fn beginEdit(&self, id: ParamID) -> tresult {
+                self.0.borrow_mut().push((id, "begin", 0.));
+                kResultOk
+            }
+            unsafe fn performEdit(&self, id: ParamID, value: f64) -> tresult {
+                self.0.borrow_mut().push((id, "edit", value));
+                kResultOk
+            }
+            unsafe fn endEdit(&self, id: ParamID) -> tresult {
+                self.0.borrow_mut().push((id, "end", 0.));
+                kResultOk
+            }
+            unsafe fn restartComponent(&self, _: i32) -> tresult {
+                kNotImplemented
+            }
+        }
+        let host = ComWrapper::new(Host::default());
+        let handler = host.to_com_ptr::<IComponentHandler>().unwrap();
+        let controller = Controller::default();
+        let id = DAC_BASE + 2;
+        unsafe {
+            controller.setComponentHandler(handler.as_ptr());
+            controller.setParamNormalized(id, 1.);
+        }
+        let editor = &controller.0;
+        editor.edit_sysex_mode(SysExMode::Efficient);
+        editor.edit(2, 2, AUTOMATION);
+        editor.begin_dac(2);
+        editor.end_dac(2);
+        assert_eq!(
+            *host.0.borrow(),
+            [(id, "begin", 0.), (id, "edit", 1.), (id, "end", 0.)]
+        );
+    }
 
     #[test]
     fn advertises_all_midi_channels_to_the_host() {

@@ -249,7 +249,7 @@ mod tests {
                 .expect("start MIDI sender");
             sender.reset(endpoint);
             let mut engine = crate::engine::Engine::default();
-            engine.param(300, 2.0 / 3.0, 0);
+            engine.configure(0, 2, 2);
             for value in 0..=127 {
                 engine.param(crate::engine::CC_BASE + 1, value as f64 / 127.0, 0);
                 sender.submit(engine.output());
@@ -265,6 +265,14 @@ mod tests {
                     break;
                 }
             }
+            engine.configure(0, 2, crate::engine::AUTOMATION);
+            engine.param(crate::engine::DAC_BASE, 1., 0);
+            sender.submit(engine.output());
+            let frame = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("full-scale DAC");
+            assert_eq!(frame.len(), 19);
+            assert_eq!((frame[4], frame[12] & 31), (127, 31));
             MIDIEndpointDispose(endpoint);
             assert_eq!(resolve_destination(Some(id)), resolve_destination(None));
             assert!(sent);

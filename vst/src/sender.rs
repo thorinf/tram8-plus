@@ -178,7 +178,7 @@ mod tests {
     fn automation_keeps_only_the_latest_value_and_preserves_short_notes() {
         let mut queue = Pending::new();
         let mut engine = Engine::default();
-        engine.param(301, 2.0 / 3.0, 0);
+        engine.configure(1, 2, 2);
         queue.reset(1);
         let initial = engine.output();
         queue.submitted = Some(initial);
@@ -238,7 +238,7 @@ mod tests {
         let receive = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut engine = Engine::default();
         engine.sysex_mode = SysExMode::Efficient;
-        engine.param(300, 2.0 / 3.0, 0);
+        engine.configure(0, 2, 2);
         sender.reset(1);
         sender.submit(engine.output());
         let (port, initial, _) = receive();
