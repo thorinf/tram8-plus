@@ -1,4 +1,4 @@
-use crate::engine::{Output, FRAME_BYTES};
+use crate::engine::{FRAME_BYTES, Output};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -171,7 +171,7 @@ fn run((lock, wake): &Shared, send: impl Fn(u32, &[u8]) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Engine, SysExMode, CC_BASE};
+    use crate::engine::{CC_BASE, Engine, SysExMode};
     use std::sync::mpsc;
 
     #[test]

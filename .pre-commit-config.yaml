@@ -32,7 +32,7 @@ repos:
     hooks:
       - id: rustfmt
         name: rustfmt
-        entry: rustfmt --edition 2021 --config skip_children=true
+        entry: rustfmt --edition 2024 --config skip_children=true
         language: system
         types: [rust]
 

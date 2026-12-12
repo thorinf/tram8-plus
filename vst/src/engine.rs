@@ -43,11 +43,7 @@ pub struct Gate(pub [i32; 6]);
 
 impl Gate {
     pub fn mpe_manager(self) -> i32 {
-        if self.0[3] == 15 {
-            15
-        } else {
-            0
-        }
+        if self.0[3] == 15 { 15 } else { 0 }
     }
 
     pub fn mpe_channel(self) -> Option<i32> {

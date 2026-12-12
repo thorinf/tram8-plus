@@ -3,11 +3,11 @@
 use crate::engine::*;
 use crate::midi::{self, MidiOutput};
 use crate::sender::Sender;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use vst3::{uid, Class, ComPtr, ComRef, ComWrapper, Interface, Steinberg::Vst::*, Steinberg::*};
+use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface, Steinberg::Vst::*, Steinberg::*, uid};
 
 const PROCESSOR: TUID = uid(0x1A2B3C4D, 0x5E6F7A8B, 0x9C0D1E2F, 0x3A4B5C6D);
 const CONTROLLER: TUID = uid(0x7E8F9A0B, 0x1C2D3E4F, 0x5A6B7C8D, 0x9E0F1A2B);
@@ -33,67 +33,75 @@ fn wstring(src: &str, dst: &mut String128) {
 }
 
 unsafe fn matches(id: FIDString, value: &CStr) -> bool {
-    !id.is_null() && CStr::from_ptr(id) == value
+    unsafe { !id.is_null() && CStr::from_ptr(id) == value }
 }
 
 unsafe fn read_state(state: *mut IBStream) -> Option<ProjectState> {
-    let stream = ComRef::from_raw(state)?;
-    let mut size = 0;
-    let mut start = 0;
-    let len = if stream.tell(&mut start) == kResultOk && stream.seek(0, 2, &mut size) == kResultOk {
-        if stream.seek(start, 0, ptr::null_mut()) != kResultOk {
-            return None;
-        }
-        usize::try_from(size.checked_sub(start)?).ok()?
-    } else {
-        // Size-less streams still support the versioned and five-word formats.
-        0
-    };
-    let mut bytes = [0; STATE_BYTES];
-    let mut got = 0;
-    if len == 0 {
-        if stream.read(bytes.as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
-            return None;
-        }
-        let (start, end) = if bytes[..4] == STATE_MAGIC.to_le_bytes() {
-            if stream.read(bytes[4..8].as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
+    unsafe {
+        let stream = ComRef::from_raw(state)?;
+        let mut size = 0;
+        let mut start = 0;
+        let len =
+            if stream.tell(&mut start) == kResultOk && stream.seek(0, 2, &mut size) == kResultOk {
+                if stream.seek(start, 0, ptr::null_mut()) != kResultOk {
+                    return None;
+                }
+                usize::try_from(size.checked_sub(start)?).ok()?
+            } else {
+                // Size-less streams still support the versioned and five-word formats.
+                0
+            };
+        let mut bytes = [0; STATE_BYTES];
+        let mut got = 0;
+        if len == 0 {
+            if stream.read(bytes.as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
                 return None;
             }
-            let version = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
-            (8, versioned_state_len(version)?)
-        } else {
-            (4, GATES * 20)
+            let (start, end) = if bytes[..4] == STATE_MAGIC.to_le_bytes() {
+                if stream.read(bytes[4..8].as_mut_ptr().cast(), 4, &mut got) != kResultOk
+                    || got != 4
+                {
+                    return None;
+                }
+                let version = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+                (8, versioned_state_len(version)?)
+            } else {
+                (4, GATES * 20)
+            };
+            for word in bytes[start..end].as_chunks_mut::<4>().0 {
+                if stream.read(word.as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
+                    return None;
+                }
+            }
+            return decode(&bytes[..end]);
+        }
+        let (words, []) = bytes.get_mut(..len)?.as_chunks_mut::<4>() else {
+            return None;
         };
-        for word in bytes[start..end].as_chunks_mut::<4>().0 {
+        for word in words {
             if stream.read(word.as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
                 return None;
             }
         }
-        return decode(&bytes[..end]);
+        decode(&bytes[..len])
     }
-    let (words, []) = bytes.get_mut(..len)?.as_chunks_mut::<4>() else {
-        return None;
-    };
-    for word in words {
-        if stream.read(word.as_mut_ptr().cast(), 4, &mut got) != kResultOk || got != 4 {
-            return None;
-        }
-    }
-    decode(&bytes[..len])
 }
 
 unsafe fn write_state(state: *mut IBStream, project: ProjectState) -> tresult {
-    let Some(stream) = ComRef::from_raw(state) else {
-        return kInvalidArgument;
-    };
-    let (mut bytes, len) = encode(project);
-    for word in bytes[..len].as_chunks_mut::<4>().0 {
-        let mut written = 0;
-        if stream.write(word.as_mut_ptr().cast(), 4, &mut written) != kResultOk || written != 4 {
-            return kResultFalse;
+    unsafe {
+        let Some(stream) = ComRef::from_raw(state) else {
+            return kInvalidArgument;
+        };
+        let (mut bytes, len) = encode(project);
+        for word in bytes[..len].as_chunks_mut::<4>().0 {
+            let mut written = 0;
+            if stream.write(word.as_mut_ptr().cast(), 4, &mut written) != kResultOk || written != 4
+            {
+                return kResultFalse;
+            }
         }
+        kResultOk
     }
-    kResultOk
 }
 
 #[derive(Default)]
@@ -104,7 +112,9 @@ struct Connection {
 
 impl Connection {
     unsafe fn initialize(&self, host: *mut FUnknown) {
-        *self.host.lock().unwrap() = ComRef::from_raw(host).and_then(|host| host.cast());
+        unsafe {
+            *self.host.lock().unwrap() = ComRef::from_raw(host).and_then(|host| host.cast());
+        }
     }
 
     fn terminate(&self) {
@@ -113,11 +123,13 @@ impl Connection {
     }
 
     unsafe fn connect(&self, peer: *mut IConnectionPoint) -> tresult {
-        let Some(peer) = ComRef::from_raw(peer) else {
-            return kInvalidArgument;
-        };
-        *self.peer.lock().unwrap() = Some(peer.to_com_ptr());
-        kResultOk
+        unsafe {
+            let Some(peer) = ComRef::from_raw(peer) else {
+                return kInvalidArgument;
+            };
+            *self.peer.lock().unwrap() = Some(peer.to_com_ptr());
+            kResultOk
+        }
     }
 
     unsafe fn disconnect(&self, peer: *mut IConnectionPoint) -> tresult {
@@ -164,9 +176,11 @@ impl Connection {
 }
 
 unsafe fn attribute(message: &ComRef<IMessage>, name: &CStr) -> Option<i64> {
-    let attributes = ComRef::from_raw(message.getAttributes())?;
-    let mut value = 0;
-    (attributes.getInt(name.as_ptr(), &mut value) == kResultOk).then_some(value)
+    unsafe {
+        let attributes = ComRef::from_raw(message.getAttributes())?;
+        let mut value = 0;
+        (attributes.getInt(name.as_ptr(), &mut value) == kResultOk).then_some(value)
+    }
 }
 
 #[derive(Default)]
@@ -253,14 +267,16 @@ impl IProcessContextRequirementsTrait for Processor {
 
 impl IPluginBaseTrait for Processor {
     unsafe fn initialize(&self, host: *mut FUnknown) -> tresult {
-        self.connection.initialize(host);
-        let mut processing = self.processing.lock().unwrap();
-        processing.sender = MidiOutput::open()
-            .and_then(|midi| Sender::start(move |endpoint, bytes| midi.send(endpoint, bytes)));
-        let endpoint = midi::resolve_destination(processing.preferred_output);
-        processing.destination = endpoint;
-        processing.resync();
-        kResultOk
+        unsafe {
+            self.connection.initialize(host);
+            let mut processing = self.processing.lock().unwrap();
+            processing.sender = MidiOutput::open()
+                .and_then(|midi| Sender::start(move |endpoint, bytes| midi.send(endpoint, bytes)));
+            let endpoint = midi::resolve_destination(processing.preferred_output);
+            processing.destination = endpoint;
+            processing.resync();
+            kResultOk
+        }
     }
     unsafe fn terminate(&self) -> tresult {
         self.connection.terminate();
@@ -272,76 +288,80 @@ impl IPluginBaseTrait for Processor {
 
 impl IConnectionPointTrait for Processor {
     unsafe fn connect(&self, peer: *mut IConnectionPoint) -> tresult {
-        self.connection.connect(peer)
+        unsafe { self.connection.connect(peer) }
     }
     unsafe fn disconnect(&self, peer: *mut IConnectionPoint) -> tresult {
-        self.connection.disconnect(peer)
+        unsafe { self.connection.disconnect(peer) }
     }
     unsafe fn notify(&self, message: *mut IMessage) -> tresult {
-        let Some(msg) = ComRef::from_raw(message) else {
-            return kInvalidArgument;
-        };
-        let id = msg.getMessageID();
-        if matches(id, c"GetMeters") {
-            let (bits, levels) = self.processing.lock().unwrap().take_meters();
-            self.connection.send_attrs(
-                c"Meters",
-                &[(c"bits", i64::from(bits)), (c"levels", levels)],
-            );
-            return kResultOk;
-        }
-        if matches(id, c"SetRouting") {
-            let (Some(gate), Some(field), Some(value)) = (
-                attribute(&msg, c"gate").and_then(|n| usize::try_from(n).ok()),
-                attribute(&msg, c"field").and_then(|n| usize::try_from(n).ok()),
-                attribute(&msg, c"value").and_then(|n| i32::try_from(n).ok()),
-            ) else {
+        unsafe {
+            let Some(msg) = ComRef::from_raw(message) else {
                 return kInvalidArgument;
             };
-            self.processing
-                .lock()
-                .unwrap()
-                .engine
-                .configure(gate, field, value);
-            return kResultOk;
-        }
-        if matches(id, c"SetSysEx") {
-            let mode = match attribute(&msg, c"fixed") {
-                Some(0) => SysExMode::Efficient,
-                Some(1) => SysExMode::FixedSize,
-                _ => return kInvalidArgument,
-            };
-            self.processing.lock().unwrap().engine.sysex_mode = mode;
-            return kResultOk;
-        }
-        if matches(id, c"SetMIDIPort") {
-            if let Some(ep) = attribute(&msg, c"endpoint").and_then(|ep| u32::try_from(ep).ok()) {
-                if let Some(id) = midi::destination_id(ep) {
+            let id = msg.getMessageID();
+            if matches(id, c"GetMeters") {
+                let (bits, levels) = self.processing.lock().unwrap().take_meters();
+                self.connection.send_attrs(
+                    c"Meters",
+                    &[(c"bits", i64::from(bits)), (c"levels", levels)],
+                );
+                return kResultOk;
+            }
+            if matches(id, c"SetRouting") {
+                let (Some(gate), Some(field), Some(value)) = (
+                    attribute(&msg, c"gate").and_then(|n| usize::try_from(n).ok()),
+                    attribute(&msg, c"field").and_then(|n| usize::try_from(n).ok()),
+                    attribute(&msg, c"value").and_then(|n| i32::try_from(n).ok()),
+                ) else {
+                    return kInvalidArgument;
+                };
+                self.processing
+                    .lock()
+                    .unwrap()
+                    .engine
+                    .configure(gate, field, value);
+                return kResultOk;
+            }
+            if matches(id, c"SetSysEx") {
+                let mode = match attribute(&msg, c"fixed") {
+                    Some(0) => SysExMode::Efficient,
+                    Some(1) => SysExMode::FixedSize,
+                    _ => return kInvalidArgument,
+                };
+                self.processing.lock().unwrap().engine.sysex_mode = mode;
+                return kResultOk;
+            }
+            if matches(id, c"SetMIDIPort") {
+                if let Some(ep) = attribute(&msg, c"endpoint").and_then(|ep| u32::try_from(ep).ok())
+                    && let Some(id) = midi::destination_id(ep)
+                {
                     let mut processing = self.processing.lock().unwrap();
                     processing.preferred_output = Some(id);
                     processing.set_destination(ep);
                 }
+            } else if matches(id, c"EditorOpened") {
+                // Discard activity from before the editor was attached.
+                self.processing.lock().unwrap().take_meters();
+            } else {
+                return kResultFalse;
             }
-        } else if matches(id, c"EditorOpened") {
-            // Discard activity from before the editor was attached.
-            self.processing.lock().unwrap().take_meters();
-        } else {
-            return kResultFalse;
+            let endpoint = self.processing.lock().unwrap().destination;
+            self.connection
+                .send(c"MIDIPort", c"endpoint", i64::from(endpoint));
+            kResultOk
         }
-        let endpoint = self.processing.lock().unwrap().destination;
-        self.connection
-            .send(c"MIDIPort", c"endpoint", i64::from(endpoint));
-        kResultOk
     }
 }
 
 impl IComponentTrait for Processor {
     unsafe fn getControllerClassId(&self, id: *mut TUID) -> tresult {
-        let Some(id) = id.as_mut() else {
-            return kInvalidArgument;
-        };
-        *id = CONTROLLER;
-        kResultOk
+        unsafe {
+            let Some(id) = id.as_mut() else {
+                return kInvalidArgument;
+            };
+            *id = CONTROLLER;
+            kResultOk
+        }
     }
     unsafe fn setIoMode(&self, _: IoMode) -> tresult {
         kResultOk
@@ -359,26 +379,28 @@ impl IComponentTrait for Processor {
         index: i32,
         info: *mut BusInfo,
     ) -> tresult {
-        let Some(info) = info.as_mut() else {
-            return kInvalidArgument;
-        };
-        if index != 0 || self.getBusCount(media, direction) == 0 {
-            return kInvalidArgument;
+        unsafe {
+            let Some(info) = info.as_mut() else {
+                return kInvalidArgument;
+            };
+            if index != 0 || self.getBusCount(media, direction) == 0 {
+                return kInvalidArgument;
+            }
+            info.mediaType = media;
+            info.direction = direction;
+            info.channelCount = if media == EVENT { 16 } else { 2 };
+            info.busType = BusTypes_::kMain as BusType;
+            info.flags = BusInfo_::BusFlags_::kDefaultActive;
+            wstring(
+                if media == EVENT {
+                    "MIDI In"
+                } else {
+                    "Audio Out"
+                },
+                &mut info.name,
+            );
+            kResultOk
         }
-        info.mediaType = media;
-        info.direction = direction;
-        info.channelCount = if media == EVENT { 16 } else { 2 };
-        info.busType = BusTypes_::kMain as BusType;
-        info.flags = BusInfo_::BusFlags_::kDefaultActive;
-        wstring(
-            if media == EVENT {
-                "MIDI In"
-            } else {
-                "Audio Out"
-            },
-            &mut info.name,
-        );
-        kResultOk
     }
     unsafe fn getRoutingInfo(&self, _: *mut RoutingInfo, _: *mut RoutingInfo) -> tresult {
         kNotImplemented
@@ -390,10 +412,12 @@ impl IComponentTrait for Processor {
         index: i32,
         _: TBool,
     ) -> tresult {
-        if index == 0 && self.getBusCount(media, dir) == 1 {
-            kResultOk
-        } else {
-            kInvalidArgument
+        unsafe {
+            if index == 0 && self.getBusCount(media, dir) == 1 {
+                kResultOk
+            } else {
+                kInvalidArgument
+            }
         }
     }
     unsafe fn setActive(&self, active: TBool) -> tresult {
@@ -406,31 +430,35 @@ impl IComponentTrait for Processor {
         kResultOk
     }
     unsafe fn setState(&self, stream: *mut IBStream) -> tresult {
-        let Some(project) = read_state(stream) else {
-            return kResultFalse;
-        };
-        let endpoint = midi::resolve_destination(project.midi_output);
-        let mut processing = self.processing.lock().unwrap();
-        processing.engine.gates = project.gates;
-        processing.engine.automation = project.automation;
-        processing.engine.sysex_mode = project.mode;
-        processing.preferred_output = project.midi_output;
-        processing.destination = endpoint;
-        processing.resync();
-        processing.reset_runtime();
-        kResultOk
+        unsafe {
+            let Some(project) = read_state(stream) else {
+                return kResultFalse;
+            };
+            let endpoint = midi::resolve_destination(project.midi_output);
+            let mut processing = self.processing.lock().unwrap();
+            processing.engine.gates = project.gates;
+            processing.engine.automation = project.automation;
+            processing.engine.sysex_mode = project.mode;
+            processing.preferred_output = project.midi_output;
+            processing.destination = endpoint;
+            processing.resync();
+            processing.reset_runtime();
+            kResultOk
+        }
     }
     unsafe fn getState(&self, stream: *mut IBStream) -> tresult {
-        let project = {
-            let processing = self.processing.lock().unwrap();
-            ProjectState {
-                gates: processing.engine.gates,
-                automation: processing.engine.automation,
-                mode: processing.engine.sysex_mode,
-                midi_output: processing.preferred_output,
-            }
-        };
-        write_state(stream, project)
+        unsafe {
+            let project = {
+                let processing = self.processing.lock().unwrap();
+                ProjectState {
+                    gates: processing.engine.gates,
+                    automation: processing.engine.automation,
+                    mode: processing.engine.sysex_mode,
+                    midi_output: processing.preferred_output,
+                }
+            };
+            write_state(stream, project)
+        }
     }
 }
 
@@ -442,10 +470,12 @@ impl IAudioProcessorTrait for Processor {
         outputs: *mut SpeakerArrangement,
         count: i32,
     ) -> tresult {
-        if inputs == 0 && count == 1 && outputs.as_ref() == Some(&SpeakerArr::kStereo) {
-            kResultOk
-        } else {
-            kResultFalse
+        unsafe {
+            if inputs == 0 && count == 1 && outputs.as_ref() == Some(&SpeakerArr::kStereo) {
+                kResultOk
+            } else {
+                kResultFalse
+            }
         }
     }
     unsafe fn getBusArrangement(
@@ -454,14 +484,16 @@ impl IAudioProcessorTrait for Processor {
         index: i32,
         out: *mut SpeakerArrangement,
     ) -> tresult {
-        let Some(out) = out.as_mut() else {
-            return kInvalidArgument;
-        };
-        if dir != OUTPUT || index != 0 {
-            return kInvalidArgument;
+        unsafe {
+            let Some(out) = out.as_mut() else {
+                return kInvalidArgument;
+            };
+            if dir != OUTPUT || index != 0 {
+                return kInvalidArgument;
+            }
+            *out = SpeakerArr::kStereo;
+            kResultOk
         }
-        *out = SpeakerArr::kStereo;
-        kResultOk
     }
     unsafe fn canProcessSampleSize(&self, size: i32) -> tresult {
         if size == SymbolicSampleSizes_::kSample32 as i32 {
@@ -483,14 +515,17 @@ impl IAudioProcessorTrait for Processor {
         0
     }
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
-        let Some(data) = data.as_mut() else {
-            return kInvalidArgument;
-        };
-        if data.symbolicSampleSize != SymbolicSampleSizes_::kSample32 as i32 {
-            return kResultFalse;
-        }
-        if data.numOutputs > 0 && data.numSamples > 0 {
-            if let Some(bus) = data.outputs.as_mut() {
+        unsafe {
+            let Some(data) = data.as_mut() else {
+                return kInvalidArgument;
+            };
+            if data.symbolicSampleSize != SymbolicSampleSizes_::kSample32 as i32 {
+                return kResultFalse;
+            }
+            if data.numOutputs > 0
+                && data.numSamples > 0
+                && let Some(bus) = data.outputs.as_mut()
+            {
                 let channels = bus.__field0.channelBuffers32;
                 if !channels.is_null() {
                     for channel in 0..bus.numChannels {
@@ -502,47 +537,48 @@ impl IAudioProcessorTrait for Processor {
                     bus.silenceFlags = (1u64 << bus.numChannels.clamp(0, 63)) - 1;
                 }
             }
-        }
-        let mut processing = self.processing.lock().unwrap();
-        processing.engine.begin_block();
-        if let Some(changes) = ComRef::from_raw(data.inputParameterChanges) {
-            for index in 0..changes.getParameterCount() {
-                let Some(queue) = ComRef::from_raw(changes.getParameterData(index)) else {
-                    continue;
-                };
-                let count = queue.getPointCount();
-                let mut value = 0.0;
-                let mut offset = 0;
-                if count > 0 && queue.getPoint(count - 1, &mut offset, &mut value) == kResultOk {
-                    processing
-                        .engine
-                        .param(queue.getParameterId(), value, offset);
+            let mut processing = self.processing.lock().unwrap();
+            processing.engine.begin_block();
+            if let Some(changes) = ComRef::from_raw(data.inputParameterChanges) {
+                for index in 0..changes.getParameterCount() {
+                    let Some(queue) = ComRef::from_raw(changes.getParameterData(index)) else {
+                        continue;
+                    };
+                    let count = queue.getPointCount();
+                    let mut value = 0.0;
+                    let mut offset = 0;
+                    if count > 0 && queue.getPoint(count - 1, &mut offset, &mut value) == kResultOk
+                    {
+                        processing
+                            .engine
+                            .param(queue.getParameterId(), value, offset);
+                    }
                 }
             }
-        }
-        let mut input = false;
-        if let Some(events) = ComRef::from_raw(data.inputEvents) {
-            for index in 0..events.getEventCount() {
-                let mut event: Event = std::mem::zeroed();
-                if events.getEvent(index, &mut event) != kResultOk {
-                    continue;
-                }
-                input = true;
-                match event.r#type as u32 {
-                    Event_::EventTypes_::kNoteOnEvent => {
-                        let n = event.__field0.noteOn;
-                        processing.engine.note(n.channel, n.pitch, n.velocity);
+            let mut input = false;
+            if let Some(events) = ComRef::from_raw(data.inputEvents) {
+                for index in 0..events.getEventCount() {
+                    let mut event: Event = std::mem::zeroed();
+                    if events.getEvent(index, &mut event) != kResultOk {
+                        continue;
                     }
-                    Event_::EventTypes_::kNoteOffEvent => {
-                        let n = event.__field0.noteOff;
-                        processing.engine.note(n.channel, n.pitch, 0.0);
+                    input = true;
+                    match event.r#type as u32 {
+                        Event_::EventTypes_::kNoteOnEvent => {
+                            let n = event.__field0.noteOn;
+                            processing.engine.note(n.channel, n.pitch, n.velocity);
+                        }
+                        Event_::EventTypes_::kNoteOffEvent => {
+                            let n = event.__field0.noteOff;
+                            processing.engine.note(n.channel, n.pitch, 0.0);
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+            processing.send(input);
+            kResultOk
         }
-        processing.send(input);
-        kResultOk
     }
 }
 
@@ -678,8 +714,10 @@ impl Class for Controller {
 
 impl IPluginBaseTrait for Controller {
     unsafe fn initialize(&self, host: *mut FUnknown) -> tresult {
-        self.0.connection.initialize(host);
-        kResultOk
+        unsafe {
+            self.0.connection.initialize(host);
+            kResultOk
+        }
     }
     unsafe fn terminate(&self) -> tresult {
         self.0.connection.terminate();
@@ -690,33 +728,36 @@ impl IPluginBaseTrait for Controller {
 
 impl IConnectionPointTrait for Controller {
     unsafe fn connect(&self, peer: *mut IConnectionPoint) -> tresult {
-        self.0.connection.connect(peer)
+        unsafe { self.0.connection.connect(peer) }
     }
     unsafe fn disconnect(&self, peer: *mut IConnectionPoint) -> tresult {
-        self.0.connection.disconnect(peer)
+        unsafe { self.0.connection.disconnect(peer) }
     }
     unsafe fn notify(&self, message: *mut IMessage) -> tresult {
-        let Some(msg) = ComRef::from_raw(message) else {
-            return kInvalidArgument;
-        };
-        let id = msg.getMessageID();
-        if matches(id, c"MIDIPort") {
-            if let Some(endpoint) =
-                attribute(&msg, c"endpoint").and_then(|ep| u32::try_from(ep).ok())
-            {
-                self.0.endpoint.store(endpoint, Relaxed);
-            }
-        } else if matches(id, c"Meters") {
-            let (Some(bits), Some(levels)) = (attribute(&msg, c"bits"), attribute(&msg, c"levels"))
-            else {
+        unsafe {
+            let Some(msg) = ComRef::from_raw(message) else {
                 return kInvalidArgument;
             };
-            self.0.activity.fetch_or(bits as u8, Relaxed);
-            self.0.levels.store(levels as u64, Relaxed);
-        } else {
-            return kResultFalse;
+            let id = msg.getMessageID();
+            if matches(id, c"MIDIPort") {
+                if let Some(endpoint) =
+                    attribute(&msg, c"endpoint").and_then(|ep| u32::try_from(ep).ok())
+                {
+                    self.0.endpoint.store(endpoint, Relaxed);
+                }
+            } else if matches(id, c"Meters") {
+                let (Some(bits), Some(levels)) =
+                    (attribute(&msg, c"bits"), attribute(&msg, c"levels"))
+                else {
+                    return kInvalidArgument;
+                };
+                self.0.activity.fetch_or(bits as u8, Relaxed);
+                self.0.levels.store(levels as u64, Relaxed);
+            } else {
+                return kResultFalse;
+            }
+            kResultOk
         }
-        kResultOk
     }
 }
 
@@ -728,14 +769,16 @@ impl IMidiMappingTrait for Controller {
         cc: CtrlNumber,
         id: *mut ParamID,
     ) -> tresult {
-        let Some(id) = id.as_mut() else {
-            return kInvalidArgument;
-        };
-        if bus != 0 || !(0..16).contains(&channel) || !(0..128).contains(&cc) {
-            return kResultFalse;
+        unsafe {
+            let Some(id) = id.as_mut() else {
+                return kInvalidArgument;
+            };
+            if bus != 0 || !(0..16).contains(&channel) || !(0..128).contains(&cc) {
+                return kResultFalse;
+            }
+            *id = CC_BASE + channel as u32 * 128 + cc as u32;
+            kResultOk
         }
-        *id = CC_BASE + channel as u32 * 128 + cc as u32;
-        kResultOk
     }
 }
 
@@ -745,16 +788,18 @@ fn hidden(id: ParamID) -> bool {
 
 impl IEditControllerTrait for Controller {
     unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
-        let Some(project) = read_state(state) else {
-            return kResultFalse;
-        };
-        *self.0.gates.lock().unwrap() = project.gates;
-        *self.0.automation.lock().unwrap() = project.automation;
-        self.0.set_sysex_mode(project.mode);
-        self.0
-            .endpoint
-            .store(midi::resolve_destination(project.midi_output), Relaxed);
-        kResultOk
+        unsafe {
+            let Some(project) = read_state(state) else {
+                return kResultFalse;
+            };
+            *self.0.gates.lock().unwrap() = project.gates;
+            *self.0.automation.lock().unwrap() = project.automation;
+            self.0.set_sysex_mode(project.mode);
+            self.0
+                .endpoint
+                .store(midi::resolve_destination(project.midi_output), Relaxed);
+            kResultOk
+        }
     }
     unsafe fn setState(&self, _: *mut IBStream) -> tresult {
         kNotImplemented
@@ -766,31 +811,33 @@ impl IEditControllerTrait for Controller {
         GATES as i32 + CC_COUNT as i32
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
-        let Some(info) = info.as_mut() else {
-            return kInvalidArgument;
-        };
-        if !(0..self.getParameterCount()).contains(&index) {
-            return kInvalidArgument;
+        unsafe {
+            let Some(info) = info.as_mut() else {
+                return kInvalidArgument;
+            };
+            if !(0..self.getParameterCount()).contains(&index) {
+                return kInvalidArgument;
+            }
+            let index = index as usize;
+            *info = std::mem::zeroed();
+            if index < GATES {
+                info.id = DAC_BASE + index as u32;
+                let title = format!("DAC {}", index + 1);
+                wstring(&title, &mut info.title);
+                wstring(&title, &mut info.shortTitle);
+                wstring("%", &mut info.units);
+                info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
+            } else {
+                let offset = index - GATES;
+                info.id = CC_BASE + offset as u32;
+                wstring(
+                    &format!("Ch {} CC {} Value", offset / 128 + 1, offset % 128),
+                    &mut info.title,
+                );
+                info.flags = ParameterInfo_::ParameterFlags_::kIsHidden;
+            }
+            kResultOk
         }
-        let index = index as usize;
-        *info = std::mem::zeroed();
-        if index < GATES {
-            info.id = DAC_BASE + index as u32;
-            let title = format!("DAC {}", index + 1);
-            wstring(&title, &mut info.title);
-            wstring(&title, &mut info.shortTitle);
-            wstring("%", &mut info.units);
-            info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
-        } else {
-            let offset = index - GATES;
-            info.id = CC_BASE + offset as u32;
-            wstring(
-                &format!("Ch {} CC {} Value", offset / 128 + 1, offset % 128),
-                &mut info.title,
-            );
-            info.flags = ParameterInfo_::ParameterFlags_::kIsHidden;
-        }
-        kResultOk
     }
     unsafe fn getParamStringByValue(
         &self,
@@ -798,17 +845,19 @@ impl IEditControllerTrait for Controller {
         value: f64,
         out: *mut String128,
     ) -> tresult {
-        let Some(out) = out.as_mut() else {
-            return kInvalidArgument;
-        };
-        if dac_index(id).is_some() && value.is_finite() {
-            wstring(&format!("{:.2}", value.clamp(0., 1.) * 100.), out);
-        } else if hidden(id) {
-            wstring(&value.to_string(), out);
-        } else {
-            return kInvalidArgument;
+        unsafe {
+            let Some(out) = out.as_mut() else {
+                return kInvalidArgument;
+            };
+            if dac_index(id).is_some() && value.is_finite() {
+                wstring(&format!("{:.2}", value.clamp(0., 1.) * 100.), out);
+            } else if hidden(id) {
+                wstring(&value.to_string(), out);
+            } else {
+                return kInvalidArgument;
+            }
+            kResultOk
         }
-        kResultOk
     }
     unsafe fn getParamValueByString(
         &self,
@@ -816,29 +865,31 @@ impl IEditControllerTrait for Controller {
         string: *mut TChar,
         value: *mut f64,
     ) -> tresult {
-        let Some(value) = value.as_mut() else {
-            return kInvalidArgument;
-        };
-        if string.is_null() {
-            return kInvalidArgument;
-        }
-        let len = (0..128).find(|&i| *string.add(i) == 0).unwrap_or(128);
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(string.cast(), len));
-        let text = text.trim();
-        let (text, scale) = if dac_index(id).is_some() {
-            (text.strip_suffix('%').unwrap_or(text).trim(), 100.)
-        } else if hidden(id) {
-            (text, 1.)
-        } else {
-            return kInvalidArgument;
-        };
-        if let Ok(input) = text.parse::<f64>() {
-            if (0.0..=scale).contains(&input) {
+        unsafe {
+            let Some(value) = value.as_mut() else {
+                return kInvalidArgument;
+            };
+            if string.is_null() {
+                return kInvalidArgument;
+            }
+            let len = (0..128).find(|&i| *string.add(i) == 0).unwrap_or(128);
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(string.cast(), len));
+            let text = text.trim();
+            let (text, scale) = if dac_index(id).is_some() {
+                (text.strip_suffix('%').unwrap_or(text).trim(), 100.)
+            } else if hidden(id) {
+                (text, 1.)
+            } else {
+                return kInvalidArgument;
+            };
+            if let Ok(input) = text.parse::<f64>()
+                && (0.0..=scale).contains(&input)
+            {
                 *value = input / scale;
                 return kResultOk;
             }
+            kResultFalse
         }
-        kResultFalse
     }
     unsafe fn normalizedParamToPlain(&self, id: ParamID, value: f64) -> f64 {
         if dac_index(id).is_some() {
@@ -870,16 +921,20 @@ impl IEditControllerTrait for Controller {
         }
     }
     unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
-        *self.0.handler.lock().unwrap() = ComRef::from_raw(handler).map(|ptr| ptr.to_com_ptr());
-        kResultOk
+        unsafe {
+            *self.0.handler.lock().unwrap() = ComRef::from_raw(handler).map(|ptr| ptr.to_com_ptr());
+            kResultOk
+        }
     }
     unsafe fn createView(&self, name: FIDString) -> *mut IPlugView {
-        #[cfg(feature = "editor")]
-        if matches(name, c"editor") {
-            return crate::editor::create(self.0.clone());
+        unsafe {
+            #[cfg(feature = "editor")]
+            if matches(name, c"editor") {
+                return crate::editor::create(self.0.clone());
+            }
+            let _ = name;
+            ptr::null_mut()
         }
-        let _ = name;
-        ptr::null_mut()
     }
 }
 
@@ -889,36 +944,40 @@ impl Class for Factory {
 }
 impl IPluginFactoryTrait for Factory {
     unsafe fn getFactoryInfo(&self, info: *mut PFactoryInfo) -> tresult {
-        let Some(info) = info.as_mut() else {
-            return kInvalidArgument;
-        };
-        *info = std::mem::zeroed();
-        info.flags = PFactoryInfo_::FactoryFlags_::kUnicode as i32;
-        cstring("thorinf", &mut info.vendor);
-        kResultOk
+        unsafe {
+            let Some(info) = info.as_mut() else {
+                return kInvalidArgument;
+            };
+            *info = std::mem::zeroed();
+            info.flags = PFactoryInfo_::FactoryFlags_::kUnicode as i32;
+            cstring("thorinf", &mut info.vendor);
+            kResultOk
+        }
     }
     unsafe fn countClasses(&self) -> i32 {
         2
     }
     unsafe fn getClassInfo(&self, index: i32, info: *mut PClassInfo) -> tresult {
-        let Some(info) = info.as_mut() else {
-            return kInvalidArgument;
-        };
-        let (cid, category, name) = match index {
-            0 => (PROCESSOR, "Audio Module Class", "tram8+"),
-            1 => (
-                CONTROLLER,
-                "Component Controller Class",
-                "tram8+ Controller",
-            ),
-            _ => return kInvalidArgument,
-        };
-        *info = std::mem::zeroed();
-        info.cid = cid;
-        info.cardinality = i32::MAX;
-        cstring(category, &mut info.category);
-        cstring(name, &mut info.name);
-        kResultOk
+        unsafe {
+            let Some(info) = info.as_mut() else {
+                return kInvalidArgument;
+            };
+            let (cid, category, name) = match index {
+                0 => (PROCESSOR, "Audio Module Class", "tram8+"),
+                1 => (
+                    CONTROLLER,
+                    "Component Controller Class",
+                    "tram8+ Controller",
+                ),
+                _ => return kInvalidArgument,
+            };
+            *info = std::mem::zeroed();
+            info.cid = cid;
+            info.cardinality = i32::MAX;
+            cstring(category, &mut info.category);
+            cstring(name, &mut info.name);
+            kResultOk
+        }
     }
     unsafe fn createInstance(
         &self,
@@ -926,48 +985,52 @@ impl IPluginFactoryTrait for Factory {
         iid: FIDString,
         object: *mut *mut c_void,
     ) -> tresult {
-        if cid.is_null() || iid.is_null() || object.is_null() {
-            return kInvalidArgument;
+        unsafe {
+            if cid.is_null() || iid.is_null() || object.is_null() {
+                return kInvalidArgument;
+            }
+            *object = ptr::null_mut();
+            let instance = match cid.cast::<TUID>().read_unaligned() {
+                PROCESSOR => ComWrapper::new(Processor::default()).to_com_ptr::<FUnknown>(),
+                CONTROLLER => ComWrapper::new(Controller::default()).to_com_ptr::<FUnknown>(),
+                _ => None,
+            };
+            let Some(instance) = instance else {
+                return kInvalidArgument;
+            };
+            let ptr = instance.as_ptr();
+            ((*(*ptr).vtbl).queryInterface)(ptr, &mut iid.cast::<TUID>().read_unaligned(), object)
         }
-        *object = ptr::null_mut();
-        let instance = match cid.cast::<TUID>().read_unaligned() {
-            PROCESSOR => ComWrapper::new(Processor::default()).to_com_ptr::<FUnknown>(),
-            CONTROLLER => ComWrapper::new(Controller::default()).to_com_ptr::<FUnknown>(),
-            _ => None,
-        };
-        let Some(instance) = instance else {
-            return kInvalidArgument;
-        };
-        let ptr = instance.as_ptr();
-        ((*(*ptr).vtbl).queryInterface)(ptr, &mut iid.cast::<TUID>().read_unaligned(), object)
     }
 }
 impl IPluginFactory2Trait for Factory {
     unsafe fn getClassInfo2(&self, index: i32, info: *mut PClassInfo2) -> tresult {
-        let Some(info) = info.as_mut() else {
-            return kInvalidArgument;
-        };
-        let mut base: PClassInfo = std::mem::zeroed();
-        if self.getClassInfo(index, &mut base) != kResultOk {
-            return kInvalidArgument;
+        unsafe {
+            let Some(info) = info.as_mut() else {
+                return kInvalidArgument;
+            };
+            let mut base: PClassInfo = std::mem::zeroed();
+            if self.getClassInfo(index, &mut base) != kResultOk {
+                return kInvalidArgument;
+            }
+            *info = std::mem::zeroed();
+            info.cid = base.cid;
+            info.cardinality = base.cardinality;
+            info.category = base.category;
+            info.name = base.name;
+            if index == 0 {
+                info.classFlags = ComponentFlags_::kDistributable;
+                cstring("Instrument", &mut info.subCategories);
+            }
+            cstring("thorinf", &mut info.vendor);
+            cstring(VERSION.trim(), &mut info.version);
+            cstring("VST 3.8.0", &mut info.sdkVersion);
+            kResultOk
         }
-        *info = std::mem::zeroed();
-        info.cid = base.cid;
-        info.cardinality = base.cardinality;
-        info.category = base.category;
-        info.name = base.name;
-        if index == 0 {
-            info.classFlags = ComponentFlags_::kDistributable;
-            cstring("Instrument", &mut info.subCategories);
-        }
-        cstring("thorinf", &mut info.vendor);
-        cstring(VERSION.trim(), &mut info.version);
-        cstring("VST 3.8.0", &mut info.sdkVersion);
-        kResultOk
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
     ComWrapper::new(Factory)
         .to_com_ptr::<IPluginFactory>()
@@ -975,7 +1038,7 @@ pub extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
         .into_raw()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn bundleEntry(_: *mut c_void) -> bool {
     // AppKit retains GPUI's registered classes for the life of the process.
     #[cfg(feature = "editor")]
@@ -987,7 +1050,7 @@ pub extern "system" fn bundleEntry(_: *mut c_void) -> bool {
             symbol: *const c_char,
             address: *mut c_void,
         }
-        extern "C" {
+        unsafe extern "C" {
             fn dladdr(address: *const c_void, info: *mut DlInfo) -> i32;
             fn dlopen(file: *const c_char, mode: i32) -> *mut c_void;
             fn dlclose(handle: *mut c_void) -> i32;
@@ -1005,7 +1068,7 @@ pub extern "system" fn bundleEntry(_: *mut c_void) -> bool {
     true
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn bundleExit() -> bool {
     true
 }

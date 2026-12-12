@@ -1,6 +1,6 @@
 #![allow(deprecated, non_snake_case, unexpected_cfgs)]
 
-use crate::engine::{self, Gate, SysExMode, GATES, PITCH_VOICE_FIELD};
+use crate::engine::{self, GATES, Gate, PITCH_VOICE_FIELD, SysExMode};
 use crate::midi;
 use crate::plugin::EditorState;
 use cocoa::base::{id, nil};
@@ -9,9 +9,9 @@ use gpui::{prelude::*, *};
 use objc::{msg_send, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
-use std::ffi::{c_void, CStr};
+use std::ffi::{CStr, c_void};
 use std::ptr;
-use std::sync::{atomic::Ordering::Relaxed, Arc};
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use vst3::{Class, ComPtr, ComWrapper, Steinberg::*};
 
@@ -249,7 +249,7 @@ impl Editor {
         }
     }
 
-    fn dac_control(&self, gate: usize, cx: &Context<Self>) -> impl IntoElement {
+    fn dac_control(&self, gate: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
         let value = engine::dac_normalized(self.automation[gate]);
         let color = MODE_COLORS[engine::AUTOMATION as usize];
         tile(format!("{:.2}%", value * 100.), CELL, color)
@@ -272,7 +272,7 @@ impl Editor {
             )
     }
 
-    fn row(&self, gate: usize, cx: &Context<Self>) -> impl IntoElement {
+    fn row(&self, gate: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
         let config = self.gates[gate];
         let mode = config.0[2];
         div()
@@ -368,7 +368,12 @@ impl Editor {
             })
     }
 
-    fn dropdown_menu(&self, menu: &Dropdown, color: u32, cx: &Context<Self>) -> impl IntoElement {
+    fn dropdown_menu(
+        &self,
+        menu: &Dropdown,
+        color: u32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let Dropdown {
             gate,
             field,
@@ -751,7 +756,7 @@ pub(crate) fn create(state: Arc<EditorState>) -> *mut IPlugView {
 }
 
 fn is_main_thread() -> bool {
-    extern "C" {
+    unsafe extern "C" {
         fn pthread_main_np() -> i32;
     }
     unsafe { pthread_main_np() != 0 }
@@ -796,48 +801,54 @@ impl Class for PlugView {
 
 impl IPlugViewTrait for PlugView {
     unsafe fn isPlatformTypeSupported(&self, kind: FIDString) -> tresult {
-        if !kind.is_null() && CStr::from_ptr(kind) == c"NSView" {
-            kResultOk
-        } else {
-            kResultFalse
+        unsafe {
+            if !kind.is_null() && CStr::from_ptr(kind) == c"NSView" {
+                kResultOk
+            } else {
+                kResultFalse
+            }
         }
     }
     unsafe fn attached(&self, parent: *mut c_void, kind: FIDString) -> tresult {
-        if !is_main_thread() || parent.is_null() || self.isPlatformTypeSupported(kind) != kResultOk
-        {
-            return kInvalidArgument;
-        }
-        self.unmount();
-        self.state.editor_opened();
-        let opts = WindowOptions {
-            window_bounds: Some(bounds()),
-            show: false,
-            focus: false,
-            is_resizable: false,
-            ..Default::default()
-        };
-        let mounted = GPUI.with(|app| {
-            app.update(|cx| {
-                let handle = cx
-                    .open_embedded_window(opts, parent, |window, cx| {
-                        if let Some(view) = native_view(window) {
-                            // The editor has a fixed size inside the host's view.
-                            let _: () = msg_send![view, setAutoresizingMask: 0usize];
-                        }
-                        cx.new(|cx| Editor::new(self.state.clone(), window, cx))
+        unsafe {
+            if !is_main_thread()
+                || parent.is_null()
+                || self.isPlatformTypeSupported(kind) != kResultOk
+            {
+                return kInvalidArgument;
+            }
+            self.unmount();
+            self.state.editor_opened();
+            let opts = WindowOptions {
+                window_bounds: Some(bounds()),
+                show: false,
+                focus: false,
+                is_resizable: false,
+                ..Default::default()
+            };
+            let mounted = GPUI.with(|app| {
+                app.update(|cx| {
+                    let handle = cx
+                        .open_embedded_window(opts, parent, |window, cx| {
+                            if let Some(view) = native_view(window) {
+                                // The editor has a fixed size inside the host's view.
+                                let _: () = msg_send![view, setAutoresizingMask: 0usize];
+                            }
+                            cx.new(|cx| Editor::new(self.state.clone(), window, cx))
+                        })
+                        .ok()?;
+                    Some(Mounted {
+                        app: cx.to_async(),
+                        window: handle,
                     })
-                    .ok()?;
-                Some(Mounted {
-                    app: cx.to_async(),
-                    window: handle,
                 })
-            })
-        });
-        *self.mounted.borrow_mut() = mounted;
-        if self.mounted.borrow().is_some() {
-            kResultOk
-        } else {
-            kResultFalse
+            });
+            *self.mounted.borrow_mut() = mounted;
+            if self.mounted.borrow().is_some() {
+                kResultOk
+            } else {
+                kResultFalse
+            }
         }
     }
     unsafe fn removed(&self) -> tresult {
@@ -857,22 +868,26 @@ impl IPlugViewTrait for PlugView {
         kResultFalse
     }
     unsafe fn getSize(&self, out: *mut ViewRect) -> tresult {
-        let Some(out) = out.as_mut() else {
-            return kInvalidArgument;
-        };
-        *out = rect();
-        kResultOk
+        unsafe {
+            let Some(out) = out.as_mut() else {
+                return kInvalidArgument;
+            };
+            *out = rect();
+            kResultOk
+        }
     }
     unsafe fn onSize(&self, new: *mut ViewRect) -> tresult {
-        let Some(new) = new.as_ref() else {
-            return kInvalidArgument;
-        };
-        if new.right.saturating_sub(new.left) != WIDTH
-            || new.bottom.saturating_sub(new.top) != HEIGHT
-        {
-            return kResultFalse;
+        unsafe {
+            let Some(new) = new.as_ref() else {
+                return kInvalidArgument;
+            };
+            if new.right.saturating_sub(new.left) != WIDTH
+                || new.bottom.saturating_sub(new.top) != HEIGHT
+            {
+                return kResultFalse;
+            }
+            kResultOk
         }
-        kResultOk
     }
     unsafe fn onFocus(&self, state: TBool) -> tresult {
         if state != 0 {
@@ -898,11 +913,13 @@ impl IPlugViewTrait for PlugView {
         kResultFalse
     }
     unsafe fn checkSizeConstraint(&self, out: *mut ViewRect) -> tresult {
-        let Some(out) = out.as_mut() else {
-            return kInvalidArgument;
-        };
-        *out = rect();
-        kResultOk
+        unsafe {
+            let Some(out) = out.as_mut() else {
+                return kInvalidArgument;
+            };
+            *out = rect();
+            kResultOk
+        }
     }
 }
 
@@ -931,7 +948,9 @@ pub fn smoke() {
     }
 
     unsafe fn click(window: id, child: id, x: f64, y: f64) {
-        drag(window, child, x, y, y);
+        unsafe {
+            drag(window, child, x, y, y);
+        }
     }
 
     unsafe fn drag(window: id, child: id, x: f64, start: f64, end: f64) {
@@ -956,15 +975,17 @@ pub fn smoke() {
     }
 
     unsafe fn key(window: id, child: id, text: &str, key_code: u16) {
-        use cocoa::foundation::NSString;
-        let characters = NSString::alloc(nil).init_str(text);
-        let window_number: isize = msg_send![window, windowNumber];
-        let event: id = msg_send![class!(NSEvent),
+        unsafe {
+            use cocoa::foundation::NSString;
+            let characters = NSString::alloc(nil).init_str(text);
+            let window_number: isize = msg_send![window, windowNumber];
+            let event: id = msg_send![class!(NSEvent),
             keyEventWithType: 10usize location: NSPoint::new(0., 0.) modifierFlags: 0usize
             timestamp: 0f64 windowNumber: window_number context: nil characters: characters
             charactersIgnoringModifiers: characters isARepeat: objc::runtime::NO keyCode: key_code];
-        let _: () = msg_send![child, keyDown: event];
-        let _: () = msg_send![characters, release];
+            let _: () = msg_send![child, keyDown: event];
+            let _: () = msg_send![characters, release];
+        }
     }
 
     // Exercise the plugin editor in an AppKit run loop with a non-zero view offset.

@@ -24,7 +24,7 @@ jobs:
     outputs:
       native: ${{ steps.scope.outputs.native }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 2
 
@@ -43,7 +43,7 @@ jobs:
 
       - name: Test the MIDI engine and project state
         run: |
-          rustc --edition 2021 --test vst/src/engine.rs -o "$RUNNER_TEMP/tram8-engine-tests"
+          rustc --edition 2024 --test vst/src/engine.rs -o "$RUNNER_TEMP/tram8-engine-tests"
           "$RUNNER_TEMP/tram8-engine-tests"
 
   vst:
@@ -51,7 +51,7 @@ jobs:
     if: needs.engine.outputs.native == 'true'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustc --version
 
       - name: Build
