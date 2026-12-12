@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.1
+
+- Removes shared locks from the VST3 audio processing path and sends SysEx using CoreMIDI
+  event lists.
+- Updates the editor to GPUI 0.3 and centres the MIDI input and output indicators.
+- Firmware and SysEx messages are unchanged. If you already use v1.3.0, update only the VST3.
+
 ## 1.3.0
 
 ### VST3 Bridge
