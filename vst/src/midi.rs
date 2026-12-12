@@ -1,3 +1,4 @@
+use crate::engine::FRAME_BYTES;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 
@@ -14,8 +15,51 @@ unsafe extern "C" {
     fn CFRelease(value: *const c_void);
 }
 
-#[repr(C, align(8))]
-struct PacketList([u8; 512]);
+// CoreMIDI packs the list and its variable-length packet on four-byte boundaries.
+// One TRAM8 frame fits in one packet, including all SysEx7 continuations.
+#[repr(C, packed(4))]
+struct EventList {
+    protocol: i32,
+    packets: u32,
+    timestamp: u64,
+    word_count: u32,
+    words: [u32; 64],
+}
+
+impl EventList {
+    fn sysex(frame: &[u8]) -> Option<Self> {
+        let [0xf0, payload @ .., 0xf7] = frame else {
+            return None;
+        };
+        if payload.is_empty() || frame.len() > FRAME_BYTES || !payload.is_ascii() {
+            return None;
+        }
+        let packets = payload.chunks(6);
+        let count = packets.len();
+        let mut words = [0; 64];
+        for (i, chunk) in packets.enumerate() {
+            // Type 3, group 0. The status replaces the MIDI 1.0 F0/F7 delimiters.
+            let status = match (i == 0, i + 1 == count) {
+                (true, true) => 0,   // complete
+                (true, false) => 1,  // start
+                (false, false) => 2, // continue
+                (false, true) => 3,  // end
+            };
+            let mut data = [0; 6];
+            data[..chunk.len()].copy_from_slice(chunk);
+            words[2 * i] =
+                u32::from_be_bytes([0x30, status << 4 | chunk.len() as u8, data[0], data[1]]);
+            words[2 * i + 1] = u32::from_be_bytes([data[2], data[3], data[4], data[5]]);
+        }
+        Some(Self {
+            protocol: 1, // kMIDIProtocol_1_0
+            packets: 1,
+            timestamp: 0,
+            word_count: (count * 2) as u32,
+            words,
+        })
+    }
+}
 
 #[link(name = "CoreMIDI", kind = "framework")]
 unsafe extern "C" {
@@ -35,16 +79,7 @@ unsafe extern "C" {
     fn MIDIOutputPortCreate(client: u32, name: CfString, out: *mut u32) -> i32;
     fn MIDIClientDispose(client: u32) -> i32;
     fn MIDIPortDispose(port: u32) -> i32;
-    fn MIDIPacketListInit(list: *mut PacketList) -> *mut c_void;
-    fn MIDIPacketListAdd(
-        list: *mut PacketList,
-        size: usize,
-        packet: *mut c_void,
-        time: u64,
-        length: usize,
-        data: *const u8,
-    ) -> *mut c_void;
-    fn MIDISend(port: u32, destination: u32, list: *const PacketList) -> i32;
+    fn MIDISendEventList(port: u32, destination: u32, list: *const EventList) -> i32;
 }
 
 const UTF8: u32 = 0x08000100;
@@ -151,12 +186,10 @@ impl MidiOutput {
     }
 
     pub fn send(&self, endpoint: u32, bytes: &[u8]) -> bool {
-        let mut list = PacketList([0; 512]);
-        unsafe {
-            let packet = MIDIPacketListInit(&mut list);
-            !MIDIPacketListAdd(&mut list, 512, packet, 0, bytes.len(), bytes.as_ptr()).is_null()
-                && MIDISend(self.port, endpoint, &list) == 0
-        }
+        let Some(list) = EventList::sysex(bytes) else {
+            return false;
+        };
+        unsafe { MIDISendEventList(self.port, endpoint, &list) == 0 }
     }
 }
 
@@ -174,6 +207,55 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{self, Sender};
     use std::time::Duration;
+
+    #[test]
+    fn sysex7_splits_at_six_bytes_and_preserves_full_precision() {
+        assert_eq!(size_of::<EventList>(), 276);
+        assert_eq!(std::mem::offset_of!(EventList, words), 20);
+        for n in 1..=FRAME_BYTES - 2 {
+            let mut frame = vec![0xf0];
+            frame.extend((1..=n).map(|i| (i * 7) as u8));
+            frame.push(0xf7);
+            let list = EventList::sysex(&frame).unwrap();
+            let words = list.words;
+            let count = list.word_count as usize;
+            assert_eq!(count, n.div_ceil(6) * 2);
+            let mut decoded = Vec::new();
+            for (i, pair) in words[..count].as_chunks::<2>().0.iter().enumerate() {
+                let [kind, header, a, b] = pair[0].to_be_bytes();
+                let status = if count == 2 {
+                    0
+                } else if i == 0 {
+                    1
+                } else if i * 2 + 2 == count {
+                    3
+                } else {
+                    2
+                };
+                assert_eq!((kind, header >> 4), (0x30, status));
+                let mut bytes = vec![a, b];
+                bytes.extend(pair[1].to_be_bytes());
+                let len = (header & 15) as usize;
+                assert_eq!(len, (n - i * 6).min(6));
+                assert!(bytes[len..].iter().all(|b| *b == 0));
+                decoded.extend_from_slice(&bytes[..len]);
+            }
+            assert_eq!(decoded, frame[1..=n]);
+        }
+        for invalid in [
+            &[][..],
+            &[0xf0, 0xf7],
+            &[0xf0, 0x80, 0xf7],
+            &[0xf0, 1],
+            &[1, 0xf7],
+        ] {
+            assert!(EventList::sysex(invalid).is_none());
+        }
+        let mut too_long = [0; FRAME_BYTES + 1];
+        too_long[0] = 0xf0;
+        too_long[FRAME_BYTES] = 0xf7;
+        assert!(EventList::sysex(&too_long).is_none());
+    }
 
     #[test]
     fn resolves_remembered_output_or_falls_back() {
@@ -195,7 +277,7 @@ mod tests {
         fn MIDIDestinationCreate(
             client: u32,
             name: CfString,
-            callback: extern "C" fn(*const PacketList, *mut c_void, *mut c_void),
+            callback: extern "C" fn(*const c_void, *mut c_void, *mut c_void),
             context: *mut c_void,
             destination: *mut u32,
         ) -> i32;
@@ -210,7 +292,7 @@ mod tests {
         data: [u8; 256],
     }
 
-    extern "C" fn receive(list: *const PacketList, context: *mut c_void, _: *mut c_void) {
+    extern "C" fn receive(list: *const c_void, context: *mut c_void, _: *mut c_void) {
         unsafe {
             let packet = &*list.cast::<ReceivedPacket>();
             if packet.packet_count != 0 && usize::from(packet.length) <= packet.data.len() {
@@ -242,9 +324,20 @@ mod tests {
             assert_eq!(status, 0);
             let id = destination_id(endpoint).expect("CoreMIDI destination ID");
             assert_eq!(resolve_destination(Some(id)), endpoint);
-            let bytes = [0xf0, 0x7d, 0x27, 0xf7];
-            let sent = output.send(endpoint, &bytes);
-            let received = rx.recv_timeout(Duration::from_secs(2));
+            // Receive through the byte-stream API to verify CoreMIDI's UMP conversion.
+            for frame in [
+                &[0xf0, 0x7d, 0x27, 0xf7][..],
+                &[0xf0, 0x7d, 0x40, 127, 0xf7],
+                &[0xf0, 0x7d, 0x57, 127, 31, 0xf7],
+                &[0xf0, 0x7d, 0x10, 127, 1, 0, 1, 2, 3, 4, 5, 6, 127, 0xf7],
+                &[
+                    0xf0, 0x7d, 0x11, 0x25, 0, 0x7f, 9, 0x22, 0x3c, 0x55, 0, 0x40, 0x60, 0x1f,
+                    0x6c, 0x44, 7, 0x20, 0xf7,
+                ],
+            ] {
+                assert!(output.send(endpoint, frame));
+                assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), frame);
+            }
             let mut sender =
                 crate::sender::Sender::start(move |port, frame| output.send(port, frame))
                     .expect("start MIDI sender");
@@ -276,8 +369,6 @@ mod tests {
             assert_eq!((frame[4], frame[12] & 31), (127, 31));
             MIDIEndpointDispose(endpoint);
             assert_eq!(resolve_destination(Some(id)), resolve_destination(None));
-            assert!(sent);
-            assert_eq!(received.unwrap(), bytes);
             assert!((1..128).contains(&frames));
         }
     }
