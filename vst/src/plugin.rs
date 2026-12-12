@@ -5,7 +5,7 @@ use crate::midi::{self, MidiOutput};
 use crate::sender::Sender;
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use vst3::{uid, Class, ComPtr, ComRef, ComWrapper, Interface, Steinberg::Vst::*, Steinberg::*};
 
@@ -175,6 +175,8 @@ struct Processing {
     sender: Option<Sender>,
     destination: u32,
     preferred_output: Option<i32>,
+    activity: u8,
+    velocity: [u16; GATES],
 }
 
 impl Processing {
@@ -191,10 +193,40 @@ impl Processing {
         }
     }
 
-    fn send(&self) -> bool {
-        self.sender
+    fn reset_runtime(&mut self) {
+        self.engine.reset_runtime();
+        self.velocity.fill(0);
+        self.activity = 0;
+    }
+
+    fn send(&mut self, input: bool) {
+        let out = self.engine.output();
+        let sent = self
+            .sender
             .as_ref()
-            .is_some_and(|sender| sender.submit(self.engine.output()))
+            .is_some_and(|sender| sender.submit(out));
+        self.activity |= u8::from(input) | (u8::from(sent) << 1);
+        // Keep short velocity hits visible until the next editor refresh.
+        for (i, level) in out.dac.into_iter().enumerate() {
+            if self.engine.gates[i].0[2] == 0 && level != 0 {
+                self.velocity[i] = level;
+            }
+        }
+    }
+
+    fn take_meters(&mut self) -> (u8, i64) {
+        let mut levels = self.engine.output().dac;
+        for (i, hit) in std::mem::take(&mut self.velocity).into_iter().enumerate() {
+            if self.engine.gates[i].0[2] == 0 && levels[i] == 0 {
+                levels[i] = hit;
+            }
+        }
+        // One byte per bar fits all eight levels into a single VST attribute.
+        let bytes = levels.map(|code| (code >> 4) as u8);
+        (
+            std::mem::take(&mut self.activity),
+            i64::from_le_bytes(bytes),
+        )
     }
 }
 
@@ -250,6 +282,14 @@ impl IConnectionPointTrait for Processor {
             return kInvalidArgument;
         };
         let id = msg.getMessageID();
+        if matches(id, c"GetMeters") {
+            let (bits, levels) = self.processing.lock().unwrap().take_meters();
+            self.connection.send_attrs(
+                c"Meters",
+                &[(c"bits", i64::from(bits)), (c"levels", levels)],
+            );
+            return kResultOk;
+        }
         if matches(id, c"SetRouting") {
             let (Some(gate), Some(field), Some(value)) = (
                 attribute(&msg, c"gate").and_then(|n| usize::try_from(n).ok()),
@@ -282,7 +322,10 @@ impl IConnectionPointTrait for Processor {
                     processing.set_destination(ep);
                 }
             }
-        } else if !matches(id, c"GetMIDIPort") {
+        } else if matches(id, c"EditorOpened") {
+            // Discard activity from before the editor was attached.
+            self.processing.lock().unwrap().take_meters();
+        } else {
             return kResultFalse;
         }
         let endpoint = self.processing.lock().unwrap().destination;
@@ -356,10 +399,10 @@ impl IComponentTrait for Processor {
     unsafe fn setActive(&self, active: TBool) -> tresult {
         let mut processing = self.processing.lock().unwrap();
         if active == 0 {
-            processing.engine.reset_runtime();
+            processing.reset_runtime();
         }
         processing.resync();
-        processing.send();
+        processing.send(false);
         kResultOk
     }
     unsafe fn setState(&self, stream: *mut IBStream) -> tresult {
@@ -374,7 +417,7 @@ impl IComponentTrait for Processor {
         processing.preferred_output = project.midi_output;
         processing.destination = endpoint;
         processing.resync();
-        processing.engine.reset_runtime();
+        processing.reset_runtime();
         kResultOk
     }
     unsafe fn getState(&self, stream: *mut IBStream) -> tresult {
@@ -498,13 +541,7 @@ impl IAudioProcessorTrait for Processor {
                 }
             }
         }
-        let output = processing.send();
-        drop(processing);
-        let activity = u8::from(input) | (u8::from(output) << 1);
-        if activity != 0 {
-            self.connection
-                .send(c"MidiActivity", c"bits", i64::from(activity));
-        }
+        processing.send(input);
         kResultOk
     }
 }
@@ -515,6 +552,7 @@ pub(crate) struct EditorState {
     fixed_sysex: AtomicBool,
     pub endpoint: AtomicU32,
     pub activity: AtomicU8,
+    levels: AtomicU64,
     handler: Mutex<Option<ComPtr<IComponentHandler>>>,
     connection: Connection,
 }
@@ -527,6 +565,7 @@ impl Default for EditorState {
             fixed_sysex: AtomicBool::new(true),
             endpoint: AtomicU32::new(0),
             activity: AtomicU8::new(0),
+            levels: AtomicU64::new(0),
             handler: Mutex::default(),
             connection: Connection::default(),
         }
@@ -619,8 +658,14 @@ impl EditorState {
         }
     }
     #[cfg(feature = "editor")]
-    pub fn query_port(&self) {
-        self.connection.send(c"GetMIDIPort", c"endpoint", 0);
+    pub fn editor_opened(&self) {
+        self.connection.send_attrs(c"EditorOpened", &[]);
+    }
+
+    #[cfg(feature = "editor")]
+    pub fn levels(&self) -> [u8; GATES] {
+        self.connection.send_attrs(c"GetMeters", &[]);
+        self.levels.load(Relaxed).to_le_bytes()
     }
 }
 
@@ -661,10 +706,13 @@ impl IConnectionPointTrait for Controller {
             {
                 self.0.endpoint.store(endpoint, Relaxed);
             }
-        } else if matches(id, c"MidiActivity") {
-            if let Some(bits) = attribute(&msg, c"bits") {
-                self.0.activity.fetch_or(bits as u8, Relaxed);
-            }
+        } else if matches(id, c"Meters") {
+            let (Some(bits), Some(levels)) = (attribute(&msg, c"bits"), attribute(&msg, c"levels"))
+            else {
+                return kInvalidArgument;
+            };
+            self.0.activity.fetch_or(bits as u8, Relaxed);
+            self.0.levels.store(levels as u64, Relaxed);
         } else {
             return kResultFalse;
         }
@@ -965,6 +1013,43 @@ pub extern "system" fn bundleExit() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meter_refresh_keeps_short_velocity_hits_for_one_frame() {
+        let mut p = Processing::default();
+        p.engine.note(0, 60, 0.5);
+        p.engine.note(0, 60, 0.);
+        p.send(true);
+        p.engine.begin_block();
+        p.send(false);
+        assert_eq!(p.engine.output().dac[0], 0);
+        assert_eq!(p.take_meters(), (1, 128));
+        assert_eq!(p.take_meters(), (0, 0));
+    }
+
+    #[test]
+    fn meters_follow_routing_and_keep_latest_levels_without_midi_output() {
+        let mut p = Processing::default();
+        p.engine.note(0, 60, 1.);
+        p.send(true);
+        p.engine.configure(0, 2, 2);
+        p.engine.configure(1, 2, 1);
+        p.engine.configure(7, 2, AUTOMATION);
+        p.engine.param(CC_BASE + 1, 1., 0);
+        p.engine.param(DAC_BASE + 7, 1., 0);
+        p.engine.note(0, 30, 0.5);
+        p.send(true);
+        p.engine.param(CC_BASE + 1, 0., 1);
+        p.send(false);
+        for _ in 0..2 {
+            assert_eq!(
+                p.take_meters().1.to_le_bytes(),
+                [0, 128, 0, 0, 0, 0, 0, 255]
+            );
+        }
+        p.reset_runtime();
+        assert_eq!(p.take_meters().1.to_le_bytes(), [0, 0, 0, 0, 0, 0, 0, 255]);
+    }
 
     #[test]
     fn only_dac_levels_are_visible_and_automatable() {

@@ -15,12 +15,13 @@ use std::sync::{atomic::Ordering::Relaxed, Arc};
 use std::time::{Duration, Instant};
 use vst3::{Class, ComPtr, ComWrapper, Steinberg::*};
 
-const WIDTH: i32 = 560;
 const HEIGHT: i32 = 316;
 const GUTTER: f32 = 16.;
 const GATE_NUMBER_WIDTH: f32 = 32.;
 const COLUMN_GAP: f32 = 2.;
-const CELL_WIDTH: f32 = (WIDTH as f32 - 2. * GUTTER - GATE_NUMBER_WIDTH - 5. * COLUMN_GAP) / 5.;
+const COLUMN_WIDTHS: [f32; 5] = [60., 97., 97., 60., 98.];
+const METER_WIDTH: f32 = 6.;
+const WIDTH: i32 = 494;
 const CELL_HEIGHT: f32 = 28.;
 const BG: u32 = 0x1a1a1e;
 const CELL: u32 = 0x2d2d2d;
@@ -28,7 +29,8 @@ const TEXT: u32 = 0xb3b3b3;
 const MUTED: u32 = 0x88888d;
 const ORANGE: u32 = 0xe6802e;
 const MODE_COLORS: [u32; 5] = [0x64c67b, 0x77b4e8, 0xe1b478, MUTED, 0xc8a0f0];
-const COLUMNS: [&str; 6] = ["#", "Ch", "Note", "DAC", "DAC Ch", "DAC Control"];
+const METER_COLORS: [u32; 5] = [0x61936f, 0x678ba9, 0xa38a66, MUTED, 0x917bad];
+const COLUMNS: [&str; 6] = ["#", "Gate Ch", "Note", "DAC Mode", "DAC Ch", "Control"];
 
 fn cell_label(field: usize, value: i32) -> String {
     if field == 4 {
@@ -69,6 +71,7 @@ struct Editor {
     ports: Vec<(u32, String)>,
     gates: [Gate; GATES],
     automation: [u16; GATES],
+    levels: [u8; GATES],
     drag: Option<(usize, Pixels, f64)>,
     endpoint: u32,
     sysex_mode: SysExMode,
@@ -99,6 +102,7 @@ impl Editor {
             ports: Vec::new(),
             gates,
             automation,
+            levels: [0; GATES],
             drag: None,
             endpoint,
             sysex_mode,
@@ -112,12 +116,15 @@ impl Editor {
         let automation = *self.state.automation.lock().unwrap();
         let endpoint = self.state.endpoint.load(Relaxed);
         let sysex_mode = self.state.sysex_mode();
+        let levels = self.state.levels();
         let activity = self.state.activity.swap(0, Relaxed);
         let now = Instant::now();
         let mut dirty = self.gates != gates
             || self.endpoint != endpoint
             || self.sysex_mode != sysex_mode
-            || self.automation != automation;
+            || self.automation != automation
+            || self.levels != levels;
+        self.levels = levels;
         self.automation = automation;
         if self.dropdown.as_ref().is_some_and(|menu| {
             let old = self.gates[menu.gate];
@@ -247,20 +254,10 @@ impl Editor {
         let color = MODE_COLORS[engine::AUTOMATION as usize];
         tile(format!("{:.2}%", value * 100.), CELL, color)
             .id(("automation", gate))
-            .relative()
-            .w(px(CELL_WIDTH))
+            .w(px(COLUMN_WIDTHS[4]))
             .flex_none()
             .cursor(CursorStyle::ResizeUpDown)
             .hover(|s| s.bg(rgb(0x3d3d3d)))
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .bottom_0()
-                    .h(px(2.))
-                    .w(relative(value as f32))
-                    .bg(rgb(color)),
-            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -296,12 +293,15 @@ impl Editor {
                 if let Some(member) = config.mpe_channel().filter(|_| column < 2) {
                     let value = if column == 0 { member } else { -1 };
                     return tile(engine::label(column, value), CELL, MUTED)
-                        .w(px(CELL_WIDTH))
+                        .w(px(COLUMN_WIDTHS[column]))
                         .flex_none()
                         .into_any_element();
                 }
                 let Some(field) = Self::column_field(config, column) else {
-                    return div().w(px(CELL_WIDTH)).flex_none().into_any_element();
+                    return div()
+                        .w(px(COLUMN_WIDTHS[column]))
+                        .flex_none()
+                        .into_any_element();
                 };
                 let value = Self::cell_value(config, field);
                 let color = if field >= 2 {
@@ -316,7 +316,7 @@ impl Editor {
                 tile(cell_label(field, value), CELL, color)
                     .id(("cell", gate * 5 + column))
                     .relative()
-                    .w(px(CELL_WIDTH))
+                    .w(px(COLUMN_WIDTHS[column]))
                     .flex_none()
                     .cursor_pointer()
                     .when(menu.is_some(), |cell| cell.bg(rgb(0x3d3d3d)))
@@ -338,6 +338,34 @@ impl Editor {
                     })
                     .into_any_element()
             }))
+            .when(mode != 3, |row| {
+                let level = if mode == engine::AUTOMATION {
+                    engine::dac_normalized(self.automation[gate]) as f32
+                } else {
+                    f32::from(self.levels[gate]) / 255.
+                };
+                let height = (level * CELL_HEIGHT).round().max(1.);
+                row.child(
+                    div()
+                        .relative()
+                        .w(px(METER_WIDTH))
+                        .flex_none()
+                        .rounded(px(2.))
+                        .bg(rgb(0x323236))
+                        .when(level > 0., |track| {
+                            track.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .w_full()
+                                    .h(px(height))
+                                    .rounded_b(px(height.min(2.)))
+                                    .when(height == CELL_HEIGHT, |bar| bar.rounded_t(px(2.)))
+                                    .bg(rgb(METER_COLORS[mode as usize])),
+                            )
+                        }),
+                )
+            })
     }
 
     fn dropdown_menu(&self, menu: &Dropdown, color: u32, cx: &Context<Self>) -> impl IntoElement {
@@ -351,6 +379,7 @@ impl Editor {
         } = menu;
         let (gate, field, column, cursor) = (*gate, *field, *column, *cursor as usize);
         let selected = Self::cell_value(self.gates[gate], field);
+        let width = px(COLUMN_WIDTHS[column]);
         let height = px(values.len().min(MENU_VISIBLE_ROWS as usize) as f32 * MENU_ROW_HEIGHT);
         let menu_height = height + px(8.);
         let top = if gate >= 3 {
@@ -359,7 +388,7 @@ impl Editor {
             px(CELL_HEIGHT + 4.)
         };
         deferred(
-            div().absolute().left_0().top(top).w(px(CELL_WIDTH)).child(
+            div().absolute().left_0().top(top).w(width).child(
                 div()
                     .id(("dropdown", gate * 5 + column))
                     .occlude()
@@ -570,7 +599,7 @@ impl Render for Editor {
                                 .w(px(if i == 0 {
                                     GATE_NUMBER_WIDTH
                                 } else {
-                                    CELL_WIDTH
+                                    COLUMN_WIDTHS[i - 1]
                                 }))
                                 .flex_none()
                                 .child(title)
@@ -779,7 +808,7 @@ impl IPlugViewTrait for PlugView {
             return kInvalidArgument;
         }
         self.unmount();
-        self.state.query_port();
+        self.state.editor_opened();
         let opts = WindowOptions {
             window_bounds: Some(bounds()),
             show: false,
@@ -950,7 +979,7 @@ pub fn smoke() {
         let _: () = msg_send![window, setReleasedWhenClosed: objc::runtime::NO];
         let content: id = msg_send![window, contentView];
         let parent: id = msg_send![class!(NSView), alloc];
-        let frame = NSRect::new(NSPoint::new(25., 19.), NSSize::new(560., 640.));
+        let frame = NSRect::new(NSPoint::new(25., 19.), NSSize::new(f64::from(WIDTH), 640.));
         let parent: id = msg_send![parent, initWithFrame: frame];
         let _: () = msg_send![content, addSubview: parent];
         let _: () = msg_send![window, makeKeyAndOrderFront: nil];
@@ -966,6 +995,9 @@ pub fn smoke() {
         assert_eq!(view.canResize(), kResultFalse);
         assert_eq!(view.getSize(&mut size), kResultOk);
         assert_eq!(size.bottom, HEIGHT);
+        assert_eq!(size.right, WIDTH);
+        let columns = GATE_NUMBER_WIDTH + COLUMN_WIDTHS.iter().sum::<f32>() + METER_WIDTH;
+        assert_eq!(columns + 6. * COLUMN_GAP + 2. * GUTTER, WIDTH as f32);
         for _ in 0..2 {
             state.edit_sysex_mode(SysExMode::FixedSize);
             state.gates.lock().unwrap()[0].0[0] = -1;
@@ -979,7 +1011,7 @@ pub fn smoke() {
             let _: objc::runtime::BOOL = msg_send![window, makeFirstResponder: child];
             run_events();
             let opened = Instant::now();
-            click(window, child, 93., 78.);
+            click(window, child, 80., 78.);
             run_events();
             assert!(
                 opened.elapsed() < Duration::from_millis(350),
@@ -988,7 +1020,8 @@ pub fn smoke() {
             );
             let child_frame: NSRect = msg_send![child, frame];
             assert_eq!(child_frame.size.height, f64::from(HEIGHT));
-            click(window, child, 93., 131.);
+            assert_eq!(child_frame.size.width, f64::from(WIDTH));
+            click(window, child, 80., 131.);
             assert_eq!(state.gates.lock().unwrap()[0].0[0], 0);
             assert_eq!(state.gates.lock().unwrap()[2].0[0], -1);
             println!(
@@ -996,41 +1029,41 @@ pub fn smoke() {
                 opened.elapsed()
             );
             run_events();
-            click(window, child, 185., 78.);
+            click(window, child, 160., 78.);
             run_events();
             key(window, child, "\u{f701}", 125);
             key(window, child, "\r", 36);
             assert_eq!(state.gates.lock().unwrap()[0].0[1], 61);
             run_events();
-            click(window, child, 185., 78.);
+            click(window, child, 160., 78.);
             run_events();
             click(window, child, 29., 42.);
             key(window, child, "\u{f701}", 125);
             key(window, child, "\r", 36);
             assert_eq!(state.gates.lock().unwrap()[0].0[1], 61);
-            click(window, child, 291., 78.);
+            click(window, child, 260., 78.);
             run_events();
-            click(window, child, 291., 128.);
+            click(window, child, 260., 128.);
             assert_eq!(state.gates.lock().unwrap()[0].0[2], 1);
             run_events();
-            click(window, child, 492., 78.);
+            click(window, child, 421., 78.);
             run_events();
             key(window, child, "\u{f701}", 125);
             key(window, child, "\r", 36);
             assert_eq!(state.gates.lock().unwrap()[0].0[PITCH_VOICE_FIELD], 1);
             run_events();
-            click(window, child, 397., 78.);
+            click(window, child, 340., 78.);
             run_events();
             key(window, child, "\u{f72b}", 119);
             key(window, child, "\r", 36);
             assert_eq!(state.gates.lock().unwrap()[0].0[3], 15);
             run_events();
-            click(window, child, 291., 78.);
+            click(window, child, 260., 78.);
             run_events();
-            click(window, child, 291., 150.);
+            click(window, child, 260., 150.);
             assert_eq!(state.gates.lock().unwrap()[0].0[2], 2);
             run_events();
-            click(window, child, 492., 78.);
+            click(window, child, 421., 78.);
             run_events();
             key(window, child, "\u{f72b}", 119);
             key(window, child, "\r", 36);
@@ -1038,39 +1071,39 @@ pub fn smoke() {
             assert_eq!(state.gates.lock().unwrap()[0].0[PITCH_VOICE_FIELD], 1);
             state.gates.lock().unwrap()[0].0[PITCH_VOICE_FIELD] = 0;
             run_events();
-            click(window, child, 291., 78.);
+            click(window, child, 260., 78.);
             run_events();
             key(window, child, "\u{f72b}", 119);
             key(window, child, "\r", 36);
             assert_eq!(state.gates.lock().unwrap()[0].0[2], engine::AUTOMATION);
             state.automation.lock().unwrap()[0] = 0;
             run_events();
-            drag(window, child, 492., 78., 38.);
+            drag(window, child, 421., 78., 38.);
             assert_eq!(state.automation.lock().unwrap()[0], engine::dac_code(0.25));
-            drag(window, child, 492., 78., -88.);
+            drag(window, child, 421., 78., -88.);
             assert_eq!(state.automation.lock().unwrap()[0], engine::DAC_MAX);
             run_events();
-            click(window, child, 93., 292.);
+            click(window, child, 80., 292.);
             run_events();
-            click(window, child, 93., 173.);
+            click(window, child, 80., 173.);
             assert_eq!(state.gates.lock().unwrap()[7].0[0], 0);
-            click(window, child, 518., 24.);
+            click(window, child, 450., 24.);
             run_events();
             click(window, child, 136., 57.);
             assert_eq!(state.sysex_mode(), SysExMode::Efficient);
             for _ in 0..32 {
-                click(window, child, 518., 24.);
+                click(window, child, 450., 24.);
             }
             run_events();
             click(window, child, 216., 57.);
             assert_eq!(state.sysex_mode(), SysExMode::FixedSize);
             for _ in 0..8 {
-                click(window, child, 518., 24.);
+                click(window, child, 450., 24.);
                 run_events();
                 let frame: NSRect = msg_send![child, frame];
                 assert_eq!(frame.size.height, f64::from(HEIGHT));
             }
-            click(window, child, 518., 24.);
+            click(window, child, 450., 24.);
             run_events();
             assert_eq!(host.requests.get(), 0);
             assert_eq!(view.getSize(&mut size), kResultOk);
