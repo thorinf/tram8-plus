@@ -1,10 +1,10 @@
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 
 type CfString = *const c_void;
 
 #[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
     fn CFStringCreateWithCString(
         allocator: *const c_void,
         text: *const c_char,
@@ -18,7 +18,7 @@ extern "C" {
 struct PacketList([u8; 512]);
 
 #[link(name = "CoreMIDI", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
     static kMIDIPropertyName: CfString;
     static kMIDIPropertyOffline: CfString;
     static kMIDIPropertyUniqueID: CfString;
@@ -191,7 +191,7 @@ mod tests {
         assert_eq!(resolve_output(Some(9999), std::iter::empty(), id_for), 0);
     }
 
-    extern "C" {
+    unsafe extern "C" {
         fn MIDIDestinationCreate(
             client: u32,
             name: CfString,

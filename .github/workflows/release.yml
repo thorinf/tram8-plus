@@ -14,7 +14,7 @@ jobs:
   check-version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify tag matches VERSION file
         run: |
@@ -30,7 +30,7 @@ jobs:
     needs: check-version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install AVR toolchain
         run: sudo apt-get update && sudo apt-get install -y gcc-avr avr-libc
@@ -41,20 +41,20 @@ jobs:
       - name: Run tests
         run: make -C firmware/tests test
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Package firmware SysEx
         run: |
           uv run --no-dev python tools/firmware-packager.py firmware/build/main.hex -v
           mv firmware/build/main_firmware.syx firmware/build/tram8-firmware.syx
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: firmware
           path: firmware/build/tram8-firmware.syx
@@ -63,7 +63,7 @@ jobs:
     needs: check-version
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustc --version
 
       - name: Build
@@ -77,7 +77,7 @@ jobs:
           cd vst/build
           zip -r tram8-bridge-macos.zip tram8-bridge.vst3
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vst
           path: vst/build/tram8-bridge-macos.zip
@@ -86,14 +86,14 @@ jobs:
     needs: [firmware, vst]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: firmware
           path: artifacts
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: vst
           path: artifacts
@@ -128,7 +128,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           body: ${{ steps.changelog.outputs.body }}
           files: artifacts/*
