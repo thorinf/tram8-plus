@@ -9,21 +9,36 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["editor"]
-editor = ["dep:gpui", "dep:cocoa", "dep:objc", "dep:raw-window-handle"]
+editor = [
+    "dep:gpui",
+    "dep:gpui_platform_macos",
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:raw-window-handle",
+]
 
 [dependencies]
 vst3 = "0.3.0"
 
 [patch.crates-io]
-gpui = { path = "build/vendor/gpui-0.2.2" }
+gpui = { path = "build/vendor/gpui-0.3.0" }
+gpui_platform_macos = { path = "build/vendor/gpui_platform_macos-0.3.0" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-cocoa = { version = "0.26", optional = true }
-objc = { version = "0.2", optional = true }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = [
+    "NSGeometry",
+    "NSString",
+] }
+objc2 = { version = "0.6", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies.gpui]
-version = "=0.2.2"
+version = "=0.3.0"
+default-features = false
+optional = true
+
+[target.'cfg(target_os = "macos")'.dependencies.gpui_platform_macos]
+version = "=0.3.0"
 default-features = false
 features = ["font-kit", "runtime_shaders"]
 optional = true

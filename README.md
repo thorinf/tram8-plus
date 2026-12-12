@@ -80,8 +80,9 @@ make -C vst preview
 
 The signed bundle is at `vst/build/tram8-bridge.vst3`. The preview opens the
 same editor in a standalone window for layout and control checks.
-The build applies a pinned GPUI AppKit patch so the editor can render inside a
-DAW view using the host's event loop.
+The build checks the GPUI and macOS backend archives against `vst/gpui.sha256` and applies
+`vst/gpui-appkit.patch`. VST3 attaches the editor synchronously to a DAW-owned NSView.
+The host keeps its own application delegate and event loop.
 
 ## Project Structure
 
