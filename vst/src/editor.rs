@@ -9,15 +9,16 @@ use objc2::{
     msg_send,
     runtime::{AnyObject, Bool},
 };
-use std::rc::Rc;
-type Obj = *mut AnyObject;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
 use std::ffi::{CStr, c_void};
 use std::ptr;
+use std::rc::Rc;
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use vst3::{Class, ComPtr, ComWrapper, Steinberg::*};
+
+type Obj = *mut AnyObject;
 
 const HEIGHT: i32 = 316;
 const GUTTER: f32 = 16.;

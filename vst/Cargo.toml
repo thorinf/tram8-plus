@@ -18,6 +18,8 @@ editor = [
 ]
 
 [dependencies]
+atomic_refcell = "0.1.14"
+triple_buffer = "9.0.1"
 vst3 = "0.3.0"
 
 [patch.crates-io]

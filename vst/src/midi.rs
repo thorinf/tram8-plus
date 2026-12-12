@@ -245,14 +245,15 @@ mod tests {
             let bytes = [0xf0, 0x7d, 0x27, 0xf7];
             let sent = output.send(endpoint, &bytes);
             let received = rx.recv_timeout(Duration::from_secs(2));
-            let sender = crate::sender::Sender::start(move |port, frame| output.send(port, frame))
-                .expect("start MIDI sender");
-            sender.reset(endpoint);
+            let mut sender =
+                crate::sender::Sender::start(move |port, frame| output.send(port, frame))
+                    .expect("start MIDI sender");
+            let route = sender.port.reset(endpoint);
             let mut engine = crate::engine::Engine::default();
             engine.configure(0, 2, 2);
             for value in 0..=127 {
                 engine.param(crate::engine::CC_BASE + 1, value as f64 / 127.0, 0);
-                sender.submit(engine.output());
+                sender.submit(route, engine.output());
             }
             let mut frames = 0;
             loop {
@@ -267,7 +268,7 @@ mod tests {
             }
             engine.configure(0, 2, crate::engine::AUTOMATION);
             engine.param(crate::engine::DAC_BASE, 1., 0);
-            sender.submit(engine.output());
+            sender.submit(route, engine.output());
             let frame = rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("full-scale DAC");

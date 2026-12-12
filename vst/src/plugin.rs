@@ -3,9 +3,13 @@
 use crate::engine::*;
 use crate::midi::{self, MidiOutput};
 use crate::sender::Sender;
+use atomic_refcell::AtomicRefCell;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface, Steinberg::Vst::*, Steinberg::*, uid};
 
@@ -183,71 +187,164 @@ unsafe fn attribute(message: &ComRef<IMessage>, name: &CStr) -> Option<i64> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Settings {
+    project: ProjectState,
+    route: u64,
+    restore: u64,
+}
+
+// Only host/UI calls lock this state. Audio reads its own copy at block boundaries.
+struct Control {
+    settings: Settings,
+    port: Option<crate::sender::Port>,
+    publish: triple_buffer::Input<Settings>,
+    automation: triple_buffer::Output<(u64, [u16; GATES])>,
+}
+
+impl Control {
+    fn publish(&mut self) {
+        self.publish.write(self.settings);
+    }
+
+    fn resync(&mut self, endpoint: u32) {
+        self.settings.route = self
+            .port
+            .as_ref()
+            .map_or(u64::from(endpoint), |p| p.reset(endpoint));
+        self.publish();
+    }
+
+    fn project(&mut self) -> ProjectState {
+        let mut project = self.settings.project;
+        let (restore, automation) = *self.automation.read();
+        if restore == self.settings.restore {
+            project.automation = automation;
+        }
+        project
+    }
+}
+
 #[derive(Default)]
+struct Meters {
+    levels: AtomicU64,
+    velocity: [AtomicU8; GATES],
+    activity: AtomicU8,
+}
+
+impl Meters {
+    fn publish(&self, engine: &Engine, out: Output, activity: u8) {
+        let levels = out.dac.map(|code| (code >> 4) as u8);
+        for (i, level) in levels.into_iter().enumerate() {
+            if engine.gates[i].0[2] != 0 {
+                self.velocity[i].store(0, Relaxed);
+            } else if level != 0 {
+                self.velocity[i].store(level, Relaxed);
+            }
+        }
+        self.levels.store(u64::from_le_bytes(levels), Release);
+        if activity != 0 {
+            self.activity.fetch_or(activity, Relaxed);
+        }
+    }
+
+    fn take(&self) -> (u8, i64) {
+        let mut levels = self.levels.load(Acquire).to_le_bytes();
+        for (level, hit) in levels.iter_mut().zip(&self.velocity) {
+            let hit = hit.swap(0, Relaxed);
+            if *level == 0 {
+                *level = hit;
+            }
+        }
+        (self.activity.swap(0, Relaxed), i64::from_le_bytes(levels))
+    }
+}
+
 struct Processing {
     engine: Engine,
     sender: Option<Sender>,
-    destination: u32,
-    preferred_output: Option<i32>,
-    activity: u8,
-    velocity: [u16; GATES],
+    settings: triple_buffer::Output<Settings>,
+    automation: triple_buffer::Input<(u64, [u16; GATES])>,
+    restore: u64,
 }
 
 impl Processing {
-    fn set_destination(&mut self, endpoint: u32) {
-        if self.destination != endpoint {
-            self.destination = endpoint;
-            self.resync();
+    fn apply_settings(&mut self, meters: &Meters) {
+        if !self.settings.update() {
+            return;
+        }
+        let settings = *self.settings.output_buffer();
+        let project = settings.project;
+        self.engine.sysex_mode = project.mode;
+        if settings.restore != self.restore {
+            self.restore = settings.restore;
+            self.engine.gates = project.gates;
+            self.engine.automation = project.automation;
+            self.engine.reset_runtime();
+            meters.take();
+        } else {
+            for (index, gate) in project.gates.into_iter().enumerate() {
+                if self.engine.gates[index] != gate {
+                    for (field, value) in gate.0.into_iter().enumerate() {
+                        self.engine.configure(index, field, value);
+                    }
+                }
+            }
         }
     }
 
-    fn resync(&self) {
-        if let Some(sender) = &self.sender {
-            sender.reset(self.destination);
-        }
-    }
-
-    fn reset_runtime(&mut self) {
-        self.engine.reset_runtime();
-        self.velocity.fill(0);
-        self.activity = 0;
-    }
-
-    fn send(&mut self, input: bool) {
+    fn send(&mut self, input: bool, meters: &Meters) {
         let out = self.engine.output();
+        let route = self.settings.output_buffer().route;
         let sent = self
             .sender
-            .as_ref()
-            .is_some_and(|sender| sender.submit(out));
-        self.activity |= u8::from(input) | (u8::from(sent) << 1);
-        // Keep short velocity hits visible until the next editor refresh.
-        for (i, level) in out.dac.into_iter().enumerate() {
-            if self.engine.gates[i].0[2] == 0 && level != 0 {
-                self.velocity[i] = level;
-            }
-        }
-    }
-
-    fn take_meters(&mut self) -> (u8, i64) {
-        let mut levels = self.engine.output().dac;
-        for (i, hit) in std::mem::take(&mut self.velocity).into_iter().enumerate() {
-            if self.engine.gates[i].0[2] == 0 && levels[i] == 0 {
-                levels[i] = hit;
-            }
-        }
-        // One byte per bar fits all eight levels into a single VST attribute.
-        let bytes = levels.map(|code| (code >> 4) as u8);
-        (
-            std::mem::take(&mut self.activity),
-            i64::from_le_bytes(bytes),
-        )
+            .as_mut()
+            .is_some_and(|sender| sender.submit(route, out));
+        meters.publish(&self.engine, out, u8::from(input) | (u8::from(sent) << 1));
     }
 }
 
-#[derive(Default)]
 struct Processor {
-    processing: Mutex<Processing>,
+    // Only process and the mutually exclusive VST lifecycle calls borrow the engine.
+    processing: AtomicRefCell<Processing>,
+    control: Mutex<Control>,
+    meters: Meters,
     connection: Connection,
+}
+
+impl Default for Processor {
+    fn default() -> Self {
+        let engine = Engine::default();
+        let settings = Settings {
+            project: ProjectState {
+                gates: engine.gates,
+                automation: engine.automation,
+                mode: engine.sysex_mode,
+                midi_output: None,
+            },
+            route: 0,
+            restore: 0,
+        };
+        let (publish, updates) = triple_buffer::triple_buffer(&settings);
+        let (automation, saved) = triple_buffer::triple_buffer(&(0, engine.automation));
+        Self {
+            processing: AtomicRefCell::new(Processing {
+                engine,
+                sender: None,
+                settings: updates,
+                automation,
+                restore: 0,
+            }),
+            control: Mutex::new(Control {
+                settings,
+                publish,
+                automation: saved,
+                port: None,
+            }),
+            meters: Meters::default(),
+            connection: Connection::default(),
+        }
+    }
 }
 
 impl Class for Processor {
@@ -269,18 +366,25 @@ impl IPluginBaseTrait for Processor {
     unsafe fn initialize(&self, host: *mut FUnknown) -> tresult {
         unsafe {
             self.connection.initialize(host);
-            let mut processing = self.processing.lock().unwrap();
+            let Ok(mut processing) = self.processing.try_borrow_mut() else {
+                return kResultFalse;
+            };
+            let mut control = self.control.lock().unwrap();
             processing.sender = MidiOutput::open()
                 .and_then(|midi| Sender::start(move |endpoint, bytes| midi.send(endpoint, bytes)));
-            let endpoint = midi::resolve_destination(processing.preferred_output);
-            processing.destination = endpoint;
-            processing.resync();
+            control.port = processing.sender.as_ref().map(|s| s.port.clone());
+            let endpoint = midi::resolve_destination(control.settings.project.midi_output);
+            control.resync(endpoint);
             kResultOk
         }
     }
     unsafe fn terminate(&self) -> tresult {
         self.connection.terminate();
-        let sender = self.processing.lock().unwrap().sender.take();
+        let Ok(mut processing) = self.processing.try_borrow_mut() else {
+            return kResultFalse;
+        };
+        self.control.lock().unwrap().port = None;
+        let sender = processing.sender.take();
         drop(sender);
         kResultOk
     }
@@ -300,7 +404,7 @@ impl IConnectionPointTrait for Processor {
             };
             let id = msg.getMessageID();
             if matches(id, c"GetMeters") {
-                let (bits, levels) = self.processing.lock().unwrap().take_meters();
+                let (bits, levels) = self.meters.take();
                 self.connection.send_attrs(
                     c"Meters",
                     &[(c"bits", i64::from(bits)), (c"levels", levels)],
@@ -315,11 +419,16 @@ impl IConnectionPointTrait for Processor {
                 ) else {
                     return kInvalidArgument;
                 };
-                self.processing
-                    .lock()
-                    .unwrap()
-                    .engine
-                    .configure(gate, field, value);
+                if gate >= GATES
+                    || !RANGES
+                        .get(field)
+                        .is_some_and(|range| range.contains(&value))
+                {
+                    return kInvalidArgument;
+                }
+                let mut control = self.control.lock().unwrap();
+                control.settings.project.gates[gate].0[field] = value;
+                control.publish();
                 return kResultOk;
             }
             if matches(id, c"SetSysEx") {
@@ -328,24 +437,28 @@ impl IConnectionPointTrait for Processor {
                     Some(1) => SysExMode::FixedSize,
                     _ => return kInvalidArgument,
                 };
-                self.processing.lock().unwrap().engine.sysex_mode = mode;
+                let mut control = self.control.lock().unwrap();
+                control.settings.project.mode = mode;
+                control.publish();
                 return kResultOk;
             }
             if matches(id, c"SetMIDIPort") {
                 if let Some(ep) = attribute(&msg, c"endpoint").and_then(|ep| u32::try_from(ep).ok())
                     && let Some(id) = midi::destination_id(ep)
                 {
-                    let mut processing = self.processing.lock().unwrap();
-                    processing.preferred_output = Some(id);
-                    processing.set_destination(ep);
+                    let mut control = self.control.lock().unwrap();
+                    control.settings.project.midi_output = Some(id);
+                    if control.settings.route as u32 != ep {
+                        control.resync(ep);
+                    }
                 }
             } else if matches(id, c"EditorOpened") {
                 // Discard activity from before the editor was attached.
-                self.processing.lock().unwrap().take_meters();
+                self.meters.take();
             } else {
                 return kResultFalse;
             }
-            let endpoint = self.processing.lock().unwrap().destination;
+            let endpoint = self.control.lock().unwrap().settings.route as u32;
             self.connection
                 .send(c"MIDIPort", c"endpoint", i64::from(endpoint));
             kResultOk
@@ -421,12 +534,18 @@ impl IComponentTrait for Processor {
         }
     }
     unsafe fn setActive(&self, active: TBool) -> tresult {
-        let mut processing = self.processing.lock().unwrap();
+        let Ok(mut processing) = self.processing.try_borrow_mut() else {
+            return kResultFalse;
+        };
+        let mut control = self.control.lock().unwrap();
+        let endpoint = control.settings.route as u32;
+        control.resync(endpoint);
+        processing.apply_settings(&self.meters);
         if active == 0 {
-            processing.reset_runtime();
+            processing.engine.reset_runtime();
+            self.meters.take();
         }
-        processing.resync();
-        processing.send(false);
+        processing.send(false, &self.meters);
         kResultOk
     }
     unsafe fn setState(&self, stream: *mut IBStream) -> tresult {
@@ -435,28 +554,16 @@ impl IComponentTrait for Processor {
                 return kResultFalse;
             };
             let endpoint = midi::resolve_destination(project.midi_output);
-            let mut processing = self.processing.lock().unwrap();
-            processing.engine.gates = project.gates;
-            processing.engine.automation = project.automation;
-            processing.engine.sysex_mode = project.mode;
-            processing.preferred_output = project.midi_output;
-            processing.destination = endpoint;
-            processing.resync();
-            processing.reset_runtime();
+            let mut control = self.control.lock().unwrap();
+            control.settings.project = project;
+            control.settings.restore += 1;
+            control.resync(endpoint);
             kResultOk
         }
     }
     unsafe fn getState(&self, stream: *mut IBStream) -> tresult {
         unsafe {
-            let project = {
-                let processing = self.processing.lock().unwrap();
-                ProjectState {
-                    gates: processing.engine.gates,
-                    automation: processing.engine.automation,
-                    mode: processing.engine.sysex_mode,
-                    midi_output: processing.preferred_output,
-                }
-            };
+            let project = self.control.lock().unwrap().project();
             write_state(stream, project)
         }
     }
@@ -537,8 +644,12 @@ impl IAudioProcessorTrait for Processor {
                     bus.silenceFlags = (1u64 << bus.numChannels.clamp(0, 63)) - 1;
                 }
             }
-            let mut processing = self.processing.lock().unwrap();
+            let Ok(mut processing) = self.processing.try_borrow_mut() else {
+                return kResultFalse;
+            };
+            processing.apply_settings(&self.meters);
             processing.engine.begin_block();
+            let previous = processing.engine.automation;
             if let Some(changes) = ComRef::from_raw(data.inputParameterChanges) {
                 for index in 0..changes.getParameterCount() {
                     let Some(queue) = ComRef::from_raw(changes.getParameterData(index)) else {
@@ -576,7 +687,11 @@ impl IAudioProcessorTrait for Processor {
                     }
                 }
             }
-            processing.send(input);
+            if processing.engine.automation != previous {
+                let snapshot = (processing.restore, processing.engine.automation);
+                processing.automation.write(snapshot);
+            }
+            processing.send(input, &self.meters);
             kResultOk
         }
     }
@@ -1078,40 +1193,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_reads_published_settings_while_control_is_busy() {
+        let processor = Processor::default();
+        let mut control = processor.control.lock().unwrap();
+        control.settings.project.gates[0].0[2] = AUTOMATION;
+        control.settings.project.automation[0] = 0xabc;
+        control.settings.restore += 1;
+        control.publish();
+        control.settings.project.mode = SysExMode::Efficient;
+        control.publish();
+
+        let mut data: ProcessData = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { processor.process(&mut data) }, kResultOk);
+        assert_eq!(processor.meters.take().1, 0xab);
+        let mut audio = processor.processing.borrow_mut();
+        assert_eq!(audio.engine.sysex_mode, SysExMode::Efficient);
+        assert_eq!(audio.engine.automation[0], 0xabc);
+        audio.automation.write((1, [42; GATES]));
+        assert_eq!(control.project().automation, [42; GATES]);
+
+        // A late block from the previous session must not overwrite the new project.
+        control.settings.restore += 1;
+        control.settings.project.automation = [203; GATES];
+        control.publish();
+        audio.automation.write((1, [1024; GATES]));
+        assert_eq!(control.project().automation, [203; GATES]);
+        drop(audio);
+        assert_eq!(unsafe { processor.process(&mut data) }, kResultOk);
+        assert_eq!(processor.meters.take().1, 12);
+    }
+
+    #[test]
     fn meter_refresh_keeps_short_velocity_hits_for_one_frame() {
-        let mut p = Processing::default();
+        let processor = Processor::default();
+        let mut p = processor.processing.borrow_mut();
         p.engine.note(0, 60, 0.5);
         p.engine.note(0, 60, 0.);
-        p.send(true);
+        p.send(true, &processor.meters);
         p.engine.begin_block();
-        p.send(false);
+        p.send(false, &processor.meters);
         assert_eq!(p.engine.output().dac[0], 0);
-        assert_eq!(p.take_meters(), (1, 128));
-        assert_eq!(p.take_meters(), (0, 0));
+        assert_eq!(processor.meters.take(), (1, 128));
+        assert_eq!(processor.meters.take(), (0, 0));
     }
 
     #[test]
     fn meters_follow_routing_and_keep_latest_levels_without_midi_output() {
-        let mut p = Processing::default();
+        let processor = Processor::default();
+        let mut p = processor.processing.borrow_mut();
         p.engine.note(0, 60, 1.);
-        p.send(true);
+        p.send(true, &processor.meters);
         p.engine.configure(0, 2, 2);
         p.engine.configure(1, 2, 1);
         p.engine.configure(7, 2, AUTOMATION);
         p.engine.param(CC_BASE + 1, 1., 0);
         p.engine.param(DAC_BASE + 7, 1., 0);
         p.engine.note(0, 30, 0.5);
-        p.send(true);
+        p.send(true, &processor.meters);
         p.engine.param(CC_BASE + 1, 0., 1);
-        p.send(false);
+        p.send(false, &processor.meters);
         for _ in 0..2 {
             assert_eq!(
-                p.take_meters().1.to_le_bytes(),
+                processor.meters.take().1.to_le_bytes(),
                 [0, 128, 0, 0, 0, 0, 0, 255]
             );
         }
-        p.reset_runtime();
-        assert_eq!(p.take_meters().1.to_le_bytes(), [0, 0, 0, 0, 0, 0, 0, 255]);
+        p.engine.reset_runtime();
+        p.send(false, &processor.meters);
+        assert_eq!(
+            processor.meters.take().1.to_le_bytes(),
+            [0, 0, 0, 0, 0, 0, 0, 255]
+        );
     }
 
     #[test]
