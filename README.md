@@ -23,7 +23,7 @@ in bootloader mode, and send the file with a MIDI SysEx tool.
 ## VST3 Plugin
 
 Optional companion plugin that receives MIDI in the DAW and sends packed SysEx to the hardware via
-CoreMIDI. Per-gate configuration of channel, note, and DAC mode (velocity, pitch, CC, off).
+CoreMIDI. Each row has its own channel, note, and DAC mode (Velocity, Pitch, CC, Off, or Automation).
 
 <p align="center">
   <img src="assets/tram8-gpui-editor.png" alt="tram8+ VST UI" width="560">
@@ -35,6 +35,12 @@ The bridge paces updates for standard MIDI. During fast automation it keeps the 
 and buffers up to four pending gate changes. Faster bursts can lose intermediate gate transitions.
 Use v1.1.0 or later of both the plugin and firmware for 19-byte full updates.
 Select **SysEx** on the module (fourth menu position).
+
+To draw a CV envelope in Ableton Live, set a row's **DAC** to **Automation**. Click the percentage
+under **DAC Control** to select the corresponding parameter, **DAC 1** through **DAC 8**. Drag up
+or down to set the level, or hold Shift while dragging for fine adjustments. If Live doesn't select
+the parameter, enable **Configure** on the device and move the control. The gate still follows
+notes. The other DAC modes ignore the automation lane.
 
 For builds with **DAC Control**, enable **MPE Mode** on the plugin in Ableton Live.
 With Live's lower zone,

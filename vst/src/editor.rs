@@ -27,7 +27,7 @@ const CELL: u32 = 0x2d2d2d;
 const TEXT: u32 = 0xb3b3b3;
 const MUTED: u32 = 0x88888d;
 const ORANGE: u32 = 0xe6802e;
-const MODE_COLORS: [u32; 4] = [0x64c67b, 0x77b4e8, 0xe1b478, MUTED];
+const MODE_COLORS: [u32; 5] = [0x64c67b, 0x77b4e8, 0xe1b478, MUTED, 0xc8a0f0];
 const COLUMNS: [&str; 6] = ["#", "Ch", "Note", "DAC", "DAC Ch", "DAC Control"];
 
 fn cell_label(field: usize, value: i32) -> String {
@@ -68,6 +68,8 @@ struct Editor {
     dropdown: Option<Dropdown>,
     ports: Vec<(u32, String)>,
     gates: [Gate; GATES],
+    automation: [u16; GATES],
+    drag: Option<(usize, Pixels, f64)>,
     endpoint: u32,
     sysex_mode: SysExMode,
     indicators: [Option<Instant>; 2],
@@ -86,6 +88,8 @@ impl Editor {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let gates = *state.gates.lock().unwrap();
+        let automation = *state.automation.lock().unwrap();
+        cx.on_release(|this, _| this.finish_drag()).detach();
         let endpoint = state.endpoint.load(Relaxed);
         let sysex_mode = state.sysex_mode();
         Self {
@@ -94,6 +98,8 @@ impl Editor {
             dropdown: None,
             ports: Vec::new(),
             gates,
+            automation,
+            drag: None,
             endpoint,
             sysex_mode,
             indicators: [None; 2],
@@ -103,12 +109,16 @@ impl Editor {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let gates = *self.state.gates.lock().unwrap();
+        let automation = *self.state.automation.lock().unwrap();
         let endpoint = self.state.endpoint.load(Relaxed);
         let sysex_mode = self.state.sysex_mode();
         let activity = self.state.activity.swap(0, Relaxed);
         let now = Instant::now();
-        let mut dirty =
-            self.gates != gates || self.endpoint != endpoint || self.sysex_mode != sysex_mode;
+        let mut dirty = self.gates != gates
+            || self.endpoint != endpoint
+            || self.sysex_mode != sysex_mode
+            || self.automation != automation;
+        self.automation = automation;
         if self.dropdown.as_ref().is_some_and(|menu| {
             let old = self.gates[menu.gate];
             let new = gates[menu.gate];
@@ -186,8 +196,7 @@ impl Editor {
             let values = if field == 3 && config.mpe_channel().is_some() {
                 vec![0, 15]
             } else {
-                let first = -i32::from(matches!(field, 0 | 1 | 3));
-                (first..=first + engine::STEPS[field]).collect::<Vec<_>>()
+                engine::RANGES[field].clone().collect()
             };
             let selected = Self::cell_value(config, field);
             let cursor = values
@@ -208,6 +217,64 @@ impl Editor {
         cx.notify();
     }
 
+    fn finish_drag(&mut self) {
+        if let Some((gate, _, _)) = self.drag.take() {
+            self.state.end_dac(gate);
+        }
+    }
+
+    fn drag_dac(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((gate, y, value)) = &mut self.drag else {
+            return;
+        };
+        let scale = if event.modifiers.shift {
+            f64::from(engine::DAC_MAX)
+        } else {
+            160.
+        };
+        *value = (*value + f64::from(*y - event.position.y) / scale).clamp(0., 1.);
+        *y = event.position.y;
+        let code = engine::dac_code(*value);
+        if self.automation[*gate] != code {
+            self.automation[*gate] = code;
+            self.state.edit_dac(*gate, code);
+            cx.notify();
+        }
+    }
+
+    fn dac_control(&self, gate: usize, cx: &Context<Self>) -> impl IntoElement {
+        let value = engine::dac_normalized(self.automation[gate]);
+        let color = MODE_COLORS[engine::AUTOMATION as usize];
+        tile(format!("{:.2}%", value * 100.), CELL, color)
+            .id(("automation", gate))
+            .relative()
+            .w(px(CELL_WIDTH))
+            .flex_none()
+            .cursor(CursorStyle::ResizeUpDown)
+            .hover(|s| s.bg(rgb(0x3d3d3d)))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .h(px(2.))
+                    .w(relative(value as f32))
+                    .bg(rgb(color)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.finish_drag();
+                    this.dropdown = None;
+                    let code = this.state.begin_dac(gate);
+                    this.automation[gate] = code;
+                    this.drag = Some((gate, event.position.y, engine::dac_normalized(code)));
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+    }
+
     fn row(&self, gate: usize, cx: &Context<Self>) -> impl IntoElement {
         let config = self.gates[gate];
         let mode = config.0[2];
@@ -223,6 +290,9 @@ impl Editor {
                     .font_weight(FontWeight::BOLD),
             )
             .children((0..5).map(|column| {
+                if column == 4 && mode == engine::AUTOMATION {
+                    return self.dac_control(gate, cx).into_any_element();
+                }
                 if let Some(member) = config.mpe_channel().filter(|_| column < 2) {
                     let value = if column == 0 { member } else { -1 };
                     return tile(engine::label(column, value), CELL, MUTED)
@@ -391,6 +461,35 @@ impl Render for Editor {
             .px(px(GUTTER))
             .pt(px(12.))
             .pb(px(GUTTER))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.finish_drag()),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.finish_drag()),
+            )
+            .when(
+                self.gates.iter().any(|g| g.0[2] == engine::AUTOMATION),
+                |root| {
+                    let drag = cx.listener(|this, event, _, cx| this.drag_dac(event, cx));
+                    root.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                window.on_mouse_event(
+                                    move |event: &MouseMoveEvent, phase, window, cx| {
+                                        if phase == DispatchPhase::Capture && event.dragging() {
+                                            drag(event, window, cx);
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute(),
+                    )
+                },
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.dropdown.take().is_some() {
                     cx.notify();
@@ -803,11 +902,22 @@ pub fn smoke() {
     }
 
     unsafe fn click(window: id, child: id, x: f64, y: f64) {
+        drag(window, child, x, y, y);
+    }
+
+    unsafe fn drag(window: id, child: id, x: f64, start: f64, end: f64) {
         let frame: NSRect = msg_send![child, frame];
-        let position: NSPoint =
-            msg_send![child, convertPoint: NSPoint::new(x, frame.size.height - y) toView: nil];
         let window_number: isize = msg_send![window, windowNumber];
-        for (kind, selector) in [(1usize, sel!(mouseDown:)), (2, sel!(mouseUp:))] {
+        for (kind, selector, y) in [
+            (1usize, sel!(mouseDown:), start),
+            (6, sel!(mouseDragged:), end),
+            (2, sel!(mouseUp:), end),
+        ] {
+            if kind == 6 && start == end {
+                continue;
+            }
+            let position: NSPoint =
+                msg_send![child, convertPoint: NSPoint::new(x, frame.size.height - y) toView: nil];
             let event: id = msg_send![class!(NSEvent),
                 mouseEventWithType: kind location: position modifierFlags: 0usize timestamp: 0f64
                 windowNumber: window_number context: nil eventNumber: 0isize
@@ -928,6 +1038,18 @@ pub fn smoke() {
             assert_eq!(state.gates.lock().unwrap()[0].0[PITCH_VOICE_FIELD], 1);
             state.gates.lock().unwrap()[0].0[PITCH_VOICE_FIELD] = 0;
             run_events();
+            click(window, child, 291., 78.);
+            run_events();
+            key(window, child, "\u{f72b}", 119);
+            key(window, child, "\r", 36);
+            assert_eq!(state.gates.lock().unwrap()[0].0[2], engine::AUTOMATION);
+            state.automation.lock().unwrap()[0] = 0;
+            run_events();
+            drag(window, child, 492., 78., 38.);
+            assert_eq!(state.automation.lock().unwrap()[0], engine::dac_code(0.25));
+            drag(window, child, 492., 78., -88.);
+            assert_eq!(state.automation.lock().unwrap()[0], engine::DAC_MAX);
+            run_events();
             click(window, child, 93., 292.);
             run_events();
             click(window, child, 93., 173.);
@@ -966,5 +1088,5 @@ pub fn smoke() {
         let _: () = msg_send![window, release];
         let _: () = msg_send![pool, drain];
     }
-    println!("GPUI dropdowns and rapid Settings clicks kept the editor at a fixed size");
+    println!("GPUI dropdowns, DAC drags and rapid Settings clicks passed");
 }
